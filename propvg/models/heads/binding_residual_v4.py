@@ -104,6 +104,8 @@ class CompetitiveBindingResidualScoring(AdaptiveBindingResidualScoring):
 
     def control_positions(self, geo, perm, target_boxes, reference_boxes, aspect):
         moved = geo.gather(2, perm[..., None].expand_as(geo))
+        if self.geometry_mode == "direction_distance":
+            return moved
         tw = (target_boxes[..., 2:]-target_boxes[..., :2]).clamp(min=1e-5)
         local = moved[..., :2]/aspect[:, None, None]/tw[:, :, None]
         # Exchange center positions but retain each reference's own dimensions.
@@ -119,7 +121,10 @@ class CompetitiveBindingResidualScoring(AdaptiveBindingResidualScoring):
         # normalize(0)==0: two zero vectors are identical, not cosine-distance 1.
         difference = difference.masked_fill((expanded-moved_q).abs().amax(-1) <= 1e-6, 0)
         tc = (target_boxes[..., :2]+target_boxes[..., 2:])/2
-        center = tc[:, :, None]+positions[..., :2]/aspect[:, None, None]
+        offset = positions[..., :2]
+        if self.geometry_mode == "direction_distance":
+            offset = offset * positions[..., 2:3].expm1()
+        center = tc[:, :, None]+offset/aspect[:, None, None]
         half = (reference_boxes[..., 2:]-reference_boxes[..., :2])[:, None]/2
         inside = ((center-half >= -1e-6) & (center+half <= 1+1e-6)).all(-1)
         # Reject a whole control if any legal moved object leaves the image.

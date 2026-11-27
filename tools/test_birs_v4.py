@@ -189,6 +189,7 @@ class BIRSV4Tests(unittest.TestCase):
 
     def test_real_head_train_and_test(self):
         options = legacy.BIRSTests().head_options()
+        options['enable_birs'] = True  # Explicit fixture, independent of the active config.
         options['birs'] = dict(version='v4',model_dim=16,num_heads=4,reference_topk=8,
                                max_targets=8,checkpoint_chunks=True)
         head = build_head(options)

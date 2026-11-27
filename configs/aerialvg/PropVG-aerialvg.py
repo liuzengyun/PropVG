@@ -5,7 +5,7 @@ from propvg.datasets.aerialvg import AerialVG  # noqa: F401
 from propvg.datasets.aerialvg_pipeline import LoadAerialVGAnnotations  # noqa: F401
 del AerialVG, LoadAerialVGAnnotations
 
-work_dir = "/media/vision/lzy/PropVG/work_dir/aerialvg/PropVG-birs5+bcem8"
+work_dir = "/media/vision/lzy/PropVG/work_dir/aerialvg/PropVG-BASE"
 
 # AerialVG provides one referred target (regions[0]); optional additional
 # region boxes serve only as proposal/teacher-style supervision.
@@ -63,8 +63,12 @@ detector_topk = 64
 # v3：聚类自适应Top-N + 稀疏关系读取 + 显式重绑定对照，仅输出Top-N。
 # v4：竞争式CF监督 + 参考软读取 + 防泄漏过滤 + 聚焦位置干预。
 # v5：每候选最近8个零重叠参考 + 文本稀疏筛选，禁止主动选null；保留v3两项BCE。
-enable_birs = True
-birs_version = "v5"  # "v1" / "v2" / "v3" / "v4" / "v5"；切v5即可启用新方案，其他开关不变。
+# v6：复用v5参考/干预；独立分差BCE + 等权概率融合 + 最终排序，无可学习β。
+enable_birs = False
+# 两模块均仅编码单位方向(x,y)和log(1+短边归一化中心距离)。
+# 旧配置缺省为legacy；复测旧9维模型时将此项设为"legacy"。
+geometry_mode = "direction_distance"
+birs_version = "v5"  # "v1" / "v2" / "v3" / "v4" / "v5" / "v6"；旧版本默认不变。
 birs_target_topn = 5
 birs_num_groups = 8  # v1/v3/v4/v5使用；不是只保留得分最高的一簇。
 birs = dict(version=birs_version, target_topn=birs_target_topn,
@@ -102,13 +106,26 @@ if birs_version == "v5":
                 reference_topk=64, duplicate_iou=0.8, neighbour_topk=8,
                 allow_null=False,  # 有合法邻居必须读取；True仅用于复测旧v5模型。
                 model_dim=128, num_heads=4, chunk_size=8,
-                permutations=2, initial_strength=0.1, max_strength=2.0,
+                permutations=2, initial_strength=0.5, max_strength=2.0,
                 final_mix=0.5, detach_inputs=False, checkpoint_chunks=True)
 
+if birs_version == "v6":
+    birs = dict(version="v6", num_groups=birs_num_groups, kmeans_iters=6,
+                seed_topk=3, min_targets=5, max_targets=32,
+                reference_topk=64, duplicate_iou=0.8, neighbour_topk=8,
+                allow_null=False, model_dim=128, num_heads=4, chunk_size=8,
+                permutations=2, final_mix=0.5, detach_inputs=False, checkpoint_chunks=True,
+                independent_loss_weight=0.1, ranking_loss_weight=0.1,
+                ranking_negative_topk=8)
+    # 原CRS BCE=1、最终BCE=0.5，均保留旧联合梯度。
+    # 新增独立BCE/排序仅更新BIRS；无β、无标准化、无额外融合超参数。
+
+
+birs["geometry_mode"] = geometry_mode
 
 # 背景信息嵌入的候选增强模块
 # Candidate background enhancement before CRS; disable for the PropVG baseline.
-enable_bcem = True
+enable_bcem = False
 bcem_sampling_mode = "ray"
 bcem_num_rays = 8
 # Used only by sector mode; 8 reproduces the original direction order.
@@ -176,6 +193,7 @@ model = dict(
               enable_birs=enable_birs, birs=birs,
               enable_bcem=enable_bcem,
               bcem=dict(context_dim=128, num_heads=4, num_sectors=bcem_num_sectors,
+                        geometry_mode=geometry_mode,
                         sampling_mode=bcem_sampling_mode, num_rays=bcem_num_rays,
                         radial_edges=(0.0, 0.10, 0.25, 0.50, 1.0),
                         angular_samples=5, radial_samples=4 if bcem_sampling_mode == "ray" else 2,

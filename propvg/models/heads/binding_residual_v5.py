@@ -142,8 +142,8 @@ class LocalBindingResidualScoring(AdaptiveBindingResidualScoring):
             width = stop-start
             local_reference = reference[:, None].expand(-1, width, -1, -1).gather(
                 2, ids[..., None].expand(-1, -1, -1, d))
-            geo = self.geometry(chunk_target, ref_boxes, aspect).gather(
-                2, ids[..., None].expand(-1, -1, -1, 9))
+            geo = self.encode_geometry(chunk_target, ref_boxes, aspect).gather(
+                2, ids[..., None].expand(-1, -1, -1, self.geometry_dim))
             branch_scores, branch_attentions = [], []
             for number in range(self.permutations+1):
                 positions = geo
@@ -178,13 +178,8 @@ class LocalBindingResidualScoring(AdaptiveBindingResidualScoring):
             # Historical policy: factual null-only selection disables residual.
             eligible_selected &= attention[..., :-1].sum(-1) > 0
         evidence = torch.where(eligible_selected, actual-counter.mean(-1), torch.zeros_like(actual))
-        strength = self.max_strength*self.strength_logit.sigmoid()
-        selected_delta = evidence*strength
-        if not self.training and int(self.trained_steps) == 0:
-            selected_delta = selected_delta*0
-        delta = logits.new_zeros(b, n).scatter(1, selected, selected_delta)
-        final = logits.squeeze(-1)+delta
-        probability = torch.where(delta == 0, scores.squeeze(-1), final.sigmoid())
+        strength, delta, final, probability = self._fuse_binding(
+            logits, scores, evidence, eligible_selected, selected)
         priority = torch.zeros_like(final)
         after = []
         for bi in range(b):
@@ -219,3 +214,14 @@ class LocalBindingResidualScoring(AdaptiveBindingResidualScoring):
                                          reference_confidence=confidence.detach().cpu(),
                                          selected_control_attention=torch.cat(control_attentions, 1).detach().cpu())
         return output
+
+    def _fuse_binding(self, logits, scores, evidence, eligible, selected):
+        """Historical v5 arithmetic; v6 overrides fusion without changing retrieval."""
+        strength = self.max_strength*self.strength_logit.sigmoid()
+        selected_delta = evidence*strength
+        if not self.training and int(self.trained_steps) == 0:
+            selected_delta = selected_delta*0
+        delta = logits.new_zeros(logits.shape[:2]).scatter(1, selected, selected_delta)
+        final = logits.squeeze(-1)+delta
+        probability = torch.where(delta == 0, scores.squeeze(-1), final.sigmoid())
+        return strength, delta, final, probability

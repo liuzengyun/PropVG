@@ -12,6 +12,7 @@ import torch
 from torch import nn
 from torch.nn import functional as F
 from propvg.layers.box_ops import box_cxcywh_to_xyxy
+from .geometry_encoding import direction_distance, geometry_dimension
 
 
 def pairwise_iou(a, b):
@@ -51,8 +52,11 @@ class BindingInteractionResidualScoring(nn.Module):
                  chunk_size=32, initial_strength=0.1, max_strength=2.0,
                  final_loss_weight=1.0, binding_loss_weight=0.1,
                  negative_topk=8, detach_inputs=False, binding_mode="residual",
-                 target_topn=5, version="v2", num_groups=8, kmeans_iters=6):
+                 target_topn=5, version="v2", num_groups=8, kmeans_iters=6,
+                 geometry_mode="legacy"):
         super().__init__()
+        self.geometry_mode = geometry_mode
+        self.geometry_dim = geometry_dimension(geometry_mode)
         if version not in ("v1", "v2"):
             raise ValueError("BIRS version must be 'v1' (clustering) or 'v2' (CRS Top-N)")
         self.version = version
@@ -84,7 +88,7 @@ class BindingInteractionResidualScoring(nn.Module):
                                               nn.LayerNorm(model_dim), nn.Tanh())
         # Nonlinearity is essential: centering a linear (ref_center - target_center)
         # encoder would CANCEL the target center, making every target equivalent.
-        self.geometry_projection = nn.Sequential(nn.Linear(9, model_dim), nn.GELU(), nn.Linear(model_dim, model_dim))
+        self.geometry_projection = nn.Sequential(nn.Linear(self.geometry_dim, model_dim), nn.GELU(), nn.Linear(model_dim, model_dim))
         self.geometry_binding = nn.Sequential(nn.Linear(model_dim * 3, model_dim), nn.GELU(),
                                               nn.LayerNorm(model_dim), nn.Tanh())
         self.strength_logit = nn.Parameter(torch.tensor(math.log(initial_strength / (max_strength - initial_strength))))
@@ -100,6 +104,8 @@ class BindingInteractionResidualScoring(nn.Module):
             policy.pop("target_topn")
             policy.pop("final_loss_scope")
             policy.update(num_groups=num_groups, kmeans_iters=kmeans_iters)
+        if geometry_mode != "legacy":
+            policy["geometry_mode"] = geometry_mode
         digest = hashlib.sha256(json.dumps(policy, sort_keys=True).encode()).digest()
         self.register_buffer("policy_signature", torch.tensor(list(digest), dtype=torch.uint8))
 
@@ -183,6 +189,13 @@ class BindingInteractionResidualScoring(nn.Module):
         ratios = (rw[:, None] / tw[:, :, None]).log().clamp(-8, 8)
         return torch.cat((offset, offset / distance[..., None], torch.log1p(distance)[..., None],
                           ratios, local.tanh()), -1)
+
+    def encode_geometry(self, target, reference, aspect):
+        if self.geometry_mode == "legacy":
+            return self.geometry(target, reference, aspect)
+        tc = (target[..., :2] + target[..., 2:]) / 2
+        rc = (reference[..., :2] + reference[..., 2:]) / 2
+        return direction_distance((rc[:, None] - tc[:, :, None]) * aspect[:, None, None])
 
     def forward(self, queries, boxes, classes, text, text_mask, scores, logits, img_metas,
                 reference_queries=None, reference_boxes=None, reference_classes=None, source_indices=None):
@@ -318,7 +331,7 @@ class BindingInteractionResidualScoring(nn.Module):
             stop = min(n, start + self.chunk_size)
             group = groups[:, start:stop].clamp(min=0)
             h = semantic[rows, group]
-            geo = self.geometry_projection(self.geometry(xyxy[:, start:stop], reference, aspect))
+            geo = self.geometry_projection(self.encode_geometry(xyxy[:, start:stop], reference, aspect))
             condition = (prototypes[rows, group] + sentence[:, None])[:, :, None].expand_as(geo)
             psi = self.geometry_binding(torch.cat((geo, condition, geo * condition), -1))
             legal = keep[:, None] & valid[:, start:stop, None] & text_valid[:, None, None]

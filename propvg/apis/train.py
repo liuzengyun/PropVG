@@ -28,6 +28,22 @@ HIDDEN_BIRS_LOG_FIELDS = frozenset({
     "birs_corrected", "birs_harmed", "birs_rank_changed",
 })
 
+BIRS_ITERATION_COUNT_FIELDS = frozenset({
+    "birs_corrected_count", "birs_harmed_count", "birs_batch_samples",
+})
+
+
+def format_birs_log_fields(history):
+    """v6: print current global-batch counts, never an averaged sample count."""
+    is_v6 = "birs_corrected_count" in history
+    fields = []
+    for key, values in history.items():
+        if key in BIRS_ITERATION_COUNT_FIELDS:
+            fields.append(f"{key}: {int(round(values[-1]))}, ")
+        elif key not in HIDDEN_BIRS_LOG_FIELDS or (is_v6 and key == "loss_birs_final"):
+            fields.append(f"{key}: {sum(values) / len(values):.4f}, ")
+    return "".join(fields)
+
 
 def set_random_seed(seed, deterministic=False, strict=False):
     """Args:
@@ -154,8 +170,7 @@ def train_model(epoch, cfg, model, optimizer, loader):
                     + f"loss_refer: {sum(loss_refer_list) / len(loss_refer_list):.4f}, "
                     + f"loss_filter: {sum(loss_filter_list) / len(loss_filter_list):.4f}, "
                     + f"lr: {optimizer.param_groups[0]['lr']:.6f}, "
-                    + "".join(f"{key}: {sum(values) / len(values):.4f}, "
-                              for key, values in auxiliary_history.items() if key not in HIDDEN_BIRS_LOG_FIELDS)
+                    + format_birs_log_fields(auxiliary_history)
                 )
 
                 values = {
@@ -165,7 +180,8 @@ def train_model(epoch, cfg, model, optimizer, loader):
                         "loss_refer": sum(loss_refer_list) / len(loss_refer_list),
                         "loss_filter": sum(loss_filter_list) / len(loss_filter_list),
                         "lr": optimizer.param_groups[0]["lr"],
-                        **{key: sum(values) / len(values) for key, values in auxiliary_history.items()},
+                        **{key: (values[-1] if key in BIRS_ITERATION_COUNT_FIELDS else sum(values) / len(values))
+                           for key, values in auxiliary_history.items()},
                     }
                 set_tracking_context(epoch=epoch + 1, global_step=epoch * batches + batch + 1)
                 # Reuse already-reduced CPU values: no new model forward,
@@ -176,7 +192,8 @@ def train_model(epoch, cfg, model, optimizer, loader):
                 window = batch % cfg.log_interval + 1
                 metrics = dict(values)  # Retain old chart names for comparisons.
                 for key, series in history.items():
-                    metrics["train/" + key] = sum(series) / len(series)
+                    metrics["train/" + key] = (series[-1] if key in BIRS_ITERATION_COUNT_FIELDS
+                                               else sum(series) / len(series))
                     metrics["train_current/" + key] = series[-1]
                     metrics["train_window/" + key] = sum(series[-window:]) / window
                 metrics["train/loss_total"] = sum(value for key, value in values.items() if key.startswith("loss_"))

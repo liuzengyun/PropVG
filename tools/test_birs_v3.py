@@ -353,6 +353,7 @@ class BIRSV3Tests(unittest.TestCase):
         options=legacy.BIRSTests().head_options();options['birs']=dict(
             version='v3',model_dim=16,num_heads=4,reference_topk=8,max_targets=8,
             cf_loss_weight=.1,cf_margin=.2,attention_soft_mix=.1,checkpoint_chunks=True)
+        options['enable_birs'] = True  # Do not depend on the user's disabled experiment default.
         head=build_head(options)
         x=torch.randn(1,768,8,8)
         metas=[dict(img_shape=(96,128),pad_shape=(128,128),refer_target_index=[0])]

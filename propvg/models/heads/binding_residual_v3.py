@@ -14,6 +14,7 @@ from torch.nn import functional as F
 from torch.utils.checkpoint import checkpoint
 
 from .binding_residual import BindingInteractionResidualScoring, pairwise_iou
+from .geometry_encoding import geometry_dimension
 
 
 class AdaptiveBindingResidualScoring(BindingInteractionResidualScoring):
@@ -22,8 +23,11 @@ class AdaptiveBindingResidualScoring(BindingInteractionResidualScoring):
                  duplicate_iou=0.8, model_dim=128, num_heads=4, chunk_size=8,
                  permutations=2, initial_strength=0.1, max_strength=2.0,
                  final_mix=0.5, detach_inputs=False, checkpoint_chunks=True,
-                 cf_loss_weight=0.0, cf_margin=0.2, attention_soft_mix=0.0):
+                 cf_loss_weight=0.0, cf_margin=0.2, attention_soft_mix=0.0,
+                 geometry_mode="legacy"):
         nn.Module.__init__(self)
+        self.geometry_mode = geometry_mode
+        self.geometry_dim = geometry_dimension(geometry_mode)
         if version != "v3":
             raise ValueError("AdaptiveBindingResidualScoring requires version='v3'")
         counts = (hidden_channels, num_groups, kmeans_iters, seed_topk, min_targets,
@@ -52,7 +56,7 @@ class AdaptiveBindingResidualScoring(BindingInteractionResidualScoring):
         self.target_projection = nn.Linear(hidden_channels, model_dim)
         self.reference_projection = nn.Linear(hidden_channels, model_dim)
         self.text_projection = nn.Linear(hidden_channels, model_dim)
-        self.geometry_projection = nn.Sequential(nn.Linear(9, model_dim), nn.GELU(), nn.Linear(model_dim, model_dim))
+        self.geometry_projection = nn.Sequential(nn.Linear(self.geometry_dim, model_dim), nn.GELU(), nn.Linear(model_dim, model_dim))
         self.pair_encoder = nn.Sequential(nn.Linear(model_dim * 4, model_dim), nn.GELU(), nn.LayerNorm(model_dim))
         self.text_attention = nn.MultiheadAttention(model_dim, num_heads, dropout=0, batch_first=True)
         self.read_norm = nn.LayerNorm(model_dim)
@@ -75,6 +79,8 @@ class AdaptiveBindingResidualScoring(BindingInteractionResidualScoring):
         # A nonzero mix DOES change inference, hence must match the checkpoint.
         if self.attention_soft_mix:
             policy["attention_soft_mix"] = self.attention_soft_mix
+        if geometry_mode != "legacy":
+            policy["geometry_mode"] = geometry_mode
         digest = hashlib.sha256(json.dumps(policy, sort_keys=True).encode()).digest()
         self.register_buffer("policy_signature", torch.tensor(list(digest), dtype=torch.uint8))
 
@@ -232,7 +238,7 @@ class AdaptiveBindingResidualScoring(BindingInteractionResidualScoring):
             legal &= source[:, start:stop, None] != ref_indices[:, None]
             legal &= pairwise_iou(target_boxes[:, start:stop], ref_boxes) < self.duplicate_iou
             legal = self.filter_references(legal, target_boxes[:, start:stop], ref_boxes)
-            geo = self.geometry(target_boxes[:, start:stop], ref_boxes, aspect)
+            geo = self.encode_geometry(target_boxes[:, start:stop], ref_boxes, aspect)
             branch_scores, branch_attentions, branch_sparse_counts = [], [], []
             changed_controls = []
             for number in range(self.permutations+1):

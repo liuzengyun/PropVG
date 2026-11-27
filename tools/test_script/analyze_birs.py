@@ -49,7 +49,7 @@ def write_report(output, records, provenance):
               "Top-1 query 改变 {} 个，其中改前改后都正确 {} 个，都错误 {} 个。".format(changed,result["both_correct_changed"],result["both_wrong_changed"]),"",
               "## 含义与限制","",
               "原 CRS 是此 checkpoint 联合训练后、加 BIRS 残差之前的得分，不是独立训练的旧 BASE。",
-              "该实验 detach_inputs=False，新增 final BCE 和 binding loss 已参与特征/CRS 学习；关闭推理残差不能撤销训练影响。",
+              "训练梯度与损失以归档配置和版本为准；联合训练下关闭推理细化不能撤销其历史训练影响。",
               "因此净纠正量衡量的是推理时残差的直接贡献；要判断整个训练方案，需要同配置独立 baseline 及额外定位损失控制实验。",
               "GT 只用于本脚本离线 IoU，不进入模型前向。框及分数来源与归档权重严格匹配。",
               "默认按原概率 CPU argsort 得到 CRS 排名，按原后处理 ranking_logits 的 stable argsort 得到最终排名。",
@@ -110,7 +110,10 @@ def main():
     provenance=dict(experiment=str(experiment),checkpoint=str(path),checkpoint_epoch=epoch,
                     checkpoint_bytes=path.stat().st_size,checkpoint_mtime_ns=path.stat().st_mtime_ns,
                     imported_source=propvg.__file__,config_sha256=hashlib.sha256(config_path.read_bytes()).hexdigest(),
-                    trained_steps=int(stage.trained_steps),strength=float(stage.max_strength*stage.strength_logit.sigmoid()),
+                    trained_steps=int(stage.trained_steps),
+                    strength=(float(stage.max_strength*stage.strength_logit.sigmoid())
+                              if hasattr(stage,"strength_logit") else None),
+                    fusion=("equal_probability_mean" if stage.version=="v6" else "logit_residual"),
                     batch_size=args.batch_size,physical_gpu=os.environ.get("CUDA_VISIBLE_DEVICES"),
                     configuration=dict(teacher=cfg.get("teacher"),enable_grab=cfg.get("enable_grab"),enable_bcem=cfg.get("enable_bcem"),
                                        img_size=cfg.get("img_size"),birs=dict(cfg.model.head.birs)))
@@ -122,7 +125,8 @@ def main():
         captured.clear()
         captured.update({key:result[key].detach().cpu() for key in wanted})
         # V3 keeps full logits for BCE but exports only its adaptive prefix.
-        for key in ("output_mask", "candidate_mask", "target_indices", "target_valid"):
+        for key in ("output_mask", "candidate_mask", "target_indices", "target_valid",
+                    "birs_logits", "birs_probabilities", "birs_probability_mask"):
             if key in result:
                 captured[key] = result[key].detach().cpu()
 

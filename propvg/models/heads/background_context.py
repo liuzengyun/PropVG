@@ -12,6 +12,8 @@ from torch import nn
 from torch.nn import functional as F
 from torch.utils.checkpoint import checkpoint
 
+from .geometry_encoding import direction_distance, geometry_dimension
+
 
 class BackgroundContextEnhancement(nn.Module):
     """Configurable paths, radial observations and recurrent transitions.
@@ -32,8 +34,11 @@ class BackgroundContextEnhancement(nn.Module):
                  chunk_size=32, use_position=True, use_transitions=True,
                  use_gru=True, use_text_attention=True, use_sparse_selection=True,
                  learnable_gate=True, checkpoint_chunks=True, num_sectors=8,
-                 sampling_mode="sector", num_rays=16, ray_lateral_offset=0.):
+                 sampling_mode="sector", num_rays=16, ray_lateral_offset=0.,
+                 geometry_mode="legacy"):
         super().__init__()
+        self.geometry_mode = geometry_mode
+        self.position_dim = geometry_dimension(geometry_mode)
         if sampling_mode not in ("sector", "ray"):
             raise ValueError("sampling_mode must be 'sector' or 'ray'")
         if isinstance(ray_lateral_offset, bool) or not math.isfinite(ray_lateral_offset) or ray_lateral_offset < 0:
@@ -126,7 +131,8 @@ class BackgroundContextEnhancement(nn.Module):
         self.region_fusion = self._mlp(context_dim * (1 + int(self.use_position)), context_dim)
         self.node_type = nn.Parameter(torch.randn(context_dim) * .02)
         if self.use_transitions:
-            self.pair_position = self._mlp(2 * self.position_dim + 1, context_dim) if self.use_position else None
+            pair_dim = 2 * self.position_dim + int(geometry_mode == "legacy")
+            self.pair_position = self._mlp(pair_dim, context_dim) if self.use_position else None
             self.transition_mlp = self._mlp(context_dim * (3 + int(self.use_position)), context_dim)
             self.transition_gru = nn.GRUCell(context_dim, context_dim) if self.use_gru else None
             self.transition_type = nn.Parameter(torch.randn(context_dim) * .02)
@@ -267,6 +273,9 @@ class BackgroundContextEnhancement(nn.Module):
         centroid = (points * weights[..., None]).sum(-2)
         short = image_sizes.min(-1).values[:, None, None, None, None]
         relative = (centroid - centers[:, :, None, None]) / short
+        if self.geometry_mode == "direction_distance":
+            position = direction_distance(relative)
+            return features, position.masked_fill(~valid[..., None], 0).to(features.dtype), valid, counts.float() / self.num_points
         # Actual Euclidean distance to the rectangle, not just a radial index.
         delta = (points - centers[:, :, None, None, None]).abs() - sizes[:, :, None, None, None] / 2
         boundary_distance = (delta.clamp(min=0).norm(dim=-1) * weights).sum(-1, keepdim=True) / short
@@ -291,8 +300,10 @@ class BackgroundContextEnhancement(nn.Module):
         inputs = [near, far, far - near]
         pair_position = None
         if self.use_position:
-            gap = position[..., 1:, 2:3] - position[..., :-1, 2:3]
-            pair_position = self.pair_position(torch.cat((position[..., :-1, :], position[..., 1:, :], gap), -1))
+            pair_geometry = [position[..., :-1, :], position[..., 1:, :]]
+            if self.geometry_mode == "legacy":
+                pair_geometry.append(position[..., 1:, 2:3] - position[..., :-1, 2:3])
+            pair_position = self.pair_position(torch.cat(pair_geometry, -1))
             inputs.append(pair_position)
         changes = self.transition_mlp(torch.cat(inputs, -1))
         transition_valid = node_valid[..., :-1] & node_valid[..., 1:]

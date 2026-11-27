@@ -50,6 +50,22 @@ def _validate_crs_checkpoint(model, state):
                          "Use a compatible CRS checkpoint, or --finetune-from to initialize new training.")
 
 
+def _validate_bcem_geometry(model, state):
+    """Never silently evaluate a 3D geometry branch with 9D position weights."""
+    base = model.module if hasattr(model, "module") else model
+    branch = getattr(getattr(base, "head", None), "bcem", None)
+    if branch is None:
+        return
+    normalized = {key[7:] if key.startswith("module.") else key: value for key, value in state.items()}
+    for key, value in branch.state_dict().items():
+        if not key.startswith(("position_mlp.", "pair_position.")):
+            continue
+        name = "head.bcem." + key
+        if name in normalized and normalized[name].shape != value.shape:
+            raise ValueError("BCEM checkpoint geometry differs from config; match geometry_mode "
+                             "('legacy' for old 9D checkpoints, 'direction_distance' for new 3D ones).")
+
+
 def _validate_birs_checkpoint(model, state):
     """Enabled BIRS must not silently load random/incompatible branch weights."""
     base = model.module if hasattr(model, "module") else model
@@ -158,6 +174,7 @@ def load_pretrained_checkpoint(model, finetune_from=None, amp=False, dataset=Non
     if is_paral_state(state) and not is_paral_model(model):
         state = de_parallel(state)
     state_copy = copy.deepcopy(state)
+    _validate_bcem_geometry(model, state_copy)
     if any((key[7:] if key.startswith("module.") else key).startswith("head.birs.") for key in state_copy):
         _validate_birs_checkpoint(model, state_copy)
     # state_copy.pop("lan_enc.embedding.weight")
@@ -196,6 +213,7 @@ def load_checkpoint(model, resume_from=None, load_from=None, amp=False, optimize
     if is_paral_state(state) and not is_paral_model(model):
         state = de_parallel(state)
     _validate_crs_checkpoint(model, state)
+    _validate_bcem_geometry(model, state)
     _validate_birs_checkpoint(model, state)
     try:
         model.load_state_dict(state, strict=True)
