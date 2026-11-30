@@ -1,10 +1,464 @@
 # 航拍视觉指代的文本条件竞争集合与关系绑定细化（BIRS）
 
-## 第六版 v6：独立概率监督与无参数关系融合
+## 第七版 v7：参考—几何评分与显式绑定排序监督（2026-11-30）
 
-更新日期：2026-11-27。实现：`propvg/models/heads/binding_residual_v6.py`，
+### 动机与修改边界
+
+当前v5的test诊断发现，真实支持和平均打乱支持高度一致，原CRS错误样本上的正负分差
+胜率接近随机。仅放大融合β不能解决分差方向不可靠的问题。因此，本版只做两项实质修改：
+
+1. 移除BIRS评分器对当前候选外观的直接输入，包括关系编码器和最终支持MLP；
+   不再构建目标投影/目标条件null的可学习参数。候选仍参与聚类、CRS排序、几何原点及参考选择。
+2. 加入v1式绑定排序损失，默认权重0.5，直接监督正确候选的未缩放分差优于同簇困难负候选。
+
+不是v1的显式协方差/随机置换期望评分，也没有引入新门控、事实BCE、固定分差margin或阶段训练。
+v5现有的参考筛选、合法参考几何循环置换、文本交互、稀疏汇聚、全候选BCE、融合倍率均保留。
+注意：代码中的有限对照是原v5按query编号确定的合法参考循环移位，训练/测试确定性一致，
+并非每次重新随机抽样；本版不改变这一操作，也不把它宣称为所有随机置换的数学期望。
+
+### 配置与兼容性
+
+```python
+enable_birs = True
+birs_version = "v7"
+# v7分支birs字典中的关键项：
+# binding_loss_weight=0.5, negative_topk=8
+# final_mix=0.5, detach_inputs=False, beta_multiplier=1.0
+```
+
+`binding_loss_weight=0`关闭新增损失，用于相同v7结构的监督消融；0.1/0.5/1是待验证权重，不保证0.5最优。
+`enable_birs=False`不构建分支；保留现有默认版本和模块开关，不自动启用v7或改变BCEM/Grab/teacher。
+v7使用独立类`ReferenceOnlyBindingResidualScoring`和schema16；v1–v6结构、策略摘要、旧配置不变。
+v7自身权重可严格加载；不能将v5完整权重直接当作v7恢复训练，因为评分器输入维度已改变。
+纯权重不包含倍率/损失等普通Python配置，测试和续训应使用该实验保存的对应配置。
+若复测`20261129_164800`的旧v5，必须保留其原`max_strength=2.0`等设置；
+当前工作配置的v5已由用户改为200，v7初次配置沿用这个当前值，没有偷偷改回2。
+不能把不同融合上界的实验当作仅评分器/损失的严格对照。
+
+### 完整数据流、维度及每一步目的
+
+令`B`为batch，`Q`为候选数，`K`为所选前缀的batch补齐长度，`H<=4`为局部参考槽数，
+`L`为文本长度，`D=128`。未开启检测Top-K时通常`Q=256`。
+
+1. **原模型产生候选与初始分数。** BEiT-3/SimFPN/检测Decoder及可选Grab/BCEM按原流程运行，
+   候选`[B,Q,256]`、框`[B,Q,4]`、完整文本`[B,L,256]`、CRS logit`[B,Q,1]`不变。
+   CRS负责候选自身与完整描述的初始匹配；本版不替换CRS。
+2. **聚类自适应Top-N。** 沿用v5：8簇、CRS前3名所属簇确定连续排名前缀，至少5、最多32，
+   输出目标索引/掩码`[B,K]`。目的在于只细化竞争候选；选择不读取GT，候选外观只在这里用于选择。
+3. **候选专属近邻参考。** 原检测Top64后IoU>=0.8去重、不回填，置信度严格>0.2，
+   排除自身及与当前候选IoU>0的参考，按短边归一化中心距离取最近最多4个。
+   参考来自原pre-BCEM Decoder经过refer_adapter；参考之间仍沿用NMS规则，并非彼此严格零重叠。
+4. **参考/文本/几何投影。** 参考256→D；文本256→D，不按候选外观构造文本条件。
+   参考相对当前候选的单位方向(x,y)和log(1+短边归一化距离)共3维，经几何MLP→D。
+   局部参考与几何均为`[B,K,H,D]`；预测框几何继续沿用原截断路径，不靠该项回归框。
+5. **关系编码移除候选外观。** 只拼接`[参考D;几何D]`，得到`[B,K,H,2D]`，
+   Linear(2D,D)、GELU、LayerNorm得到`[B,K,H,D]`。
+   不拼接当前候选，不加入候选×参考；目的在于减少候选外观直接主导BIRS评分的绕行。
+6. **完整文本读取与参考汇聚。** 每个关系token读取全部有效文本token，经原MultiheadAttention、
+   残差和LayerNorm，仍为`[B,K,H,D]`。Linear(D,1)得到参考logit，masked sparsemax产生参考权重。
+   有合法参考时必须读真实参考；空集仅允许零值fallback。加权汇聚得到`[B,K,D]`。
+7. **支持分移除候选外观。** 只拼接`[有效文本均值D;关系汇聚D]`，得到`[B,K,2D]`，
+   支持MLP(2D,D,1)输出`A[B,K]`。没有目标投影、候选外观文本条件或候选特征的直接末层旁路。
+8. **原v5反事实对照不变。** 固定参考集合/参考特征/候选框/完整文本，只循环重绑定参考几何，
+   默认2组，同一评分器得到`C[B,K,2]`。参考注意力仍按每个分支重新计算，未额外改成固定注意力。
+   至少2个合法参考时`d=A-mean(C)`；不足2个时`d=0`。分差和残差散射回`[B,Q]`。
+9. **融合与输出不变。** `z_final=z_CRS + beta_multiplier * beta * d`，
+   `beta=max_strength*sigmoid(strength_logit)`。倍率训练/评估统一生效，β继续可学习。
+   所选连续Top-N内按最终logit稳定重排序，未选候选仍参与BCE但不输出；不修改框坐标。
+   尚无有效优化步的评估仍保留原v5的零残差保护。
+
+### 损失、正负配对与梯度
+
+\[
+L=L_{\mathrm{other}}+L_{\mathrm{CRS}}+0.5L_{\mathrm{fusion}}
+  +\lambda_{\mathrm{binding}}L_{\mathrm{binding}},\quad
+\lambda_{\mathrm{binding}}=0.5.
+\]
+
+原CRS BCE×1和融合BCE×`final_mix=0.5`都覆盖全部有效候选，继续使用原Hungarian refer标签。
+并非只监督Top-N，也不加入v6式独立IoU定位BCE。原检测/分割等模块损失由原开关控制。
+
+新增项按图选择以下正负对：
+
+- 正候选：原refer标签>0、与唯一refer GT的IoU>=0.5，位于Top-N且至少2个合法参考。
+- 负候选：原refer标签=0、IoU恰为0、同簇，位于Top-N且至少2个合法参考。
+- 按**原CRS**得分选最多`negative_topk=8`个负候选，不按BIRS分差挑选。
+- 每个正候选先对其负候选平均，再对该图正候选平均，最后对全局batch中有配对的图平均。
+  正候选缺失/不在前缀、参考不足、没有同簇零重叠负候选时跳过新增项，不跳过原两项BCE。
+
+\[
+L_{\mathrm{binding}}
+=\operatorname{mean}_{\mathrm{valid\ images}}
+ \operatorname{mean}_{p}
+ \operatorname{mean}_{n}
+ \operatorname{softplus}(d_n-d_p).
+\]
+
+它约束**相对分差方向**，不要求所有正候选`d>某固定值`或所有负候选`d<0`。
+监督作用于未乘β/倍率的d，β不能靠变大满足该约束。配置权重0时返回连通零损失，兼容DDP。
+
+默认`detach_inputs=False`：新增绑定损失更新参考/文本/几何投影、关系编码、交互、权重及支持评分器，
+并通过参考和文本路径影响前序共享网络。融合BCE另外更新CRS及β。
+移除目标外观直接输入不等于隔离前序梯度：参考来自共享Decoder，可含全局上下文，其他候选也可能
+把当前目标作为参考；原CRS BCE的梯度不变。若显式设detach_inputs=True，继续沿用原v5截断语义。
+
+### 日志与验证接口
+
+沿用`log_interval=50`输出，不新增每iter额外行；报告`loss_birs_binding`、
+`birs_binding_samples`（有配对图像数）、`birs_binding_pairs`（正负对数）、
+`birs_binding_win_rate`（正分差胜率、平局半分）、`birs_binding_gap`（平均d正−d负）。
+改对/改错/批大小按当前全局batch整数输出；训练中的最终验证指标仍为融合结果。
+可继续使用`branch.diagnostics()`取得参考/目标索引、真实/对照支持、分差及本次绑定监督配对。
+单独`_score_local`测试固定参考/几何/文本时改变候选外观，输出必须逐值不变；
+整模型改变候选外观可能改变聚类、CRS或参考上下文，不能要求整模型不变。
+
+### 局限和消融
+
+- 反事实几何交换不一定破坏描述相关关系，绑定监督可能含噪声；不能宣称所有干预语义有效。
+- 当前同簇正负对可能稀少，应观察binding_samples/pairs；不以放宽到错误标注来凑满batch。
+- 几何仍可能被评分器忽略；移除直接外观输入和加损失不是已证明的性能保证。
+- 文本只描述外观或参考不可见时，关系支路可能无帮助，原CRS仍承担基本定位。
+- 默认0.5损失权重可能改变前序训练，应与0、0.1、1同配置比较；不把测试集用于选权重。
+- 与当前v5相比同时改变了输入和监督，推荐再做v7(binding_loss_weight=0)以区分两者贡献。
+
+### 实现验证
+
+v7专项15项CPU检查通过：直接评分对候选外观逐值不变；独立参考/文本输入有梯度；
+绑定损失独立反传能更新参考、几何、交互和支持评分参数，但不更新β；两项全候选BCE口径不变；
+无参考/单参考/无GT/无有效框安全；模拟DDP计数及全局有效图像归一化正确；
+旧v5与v7权重不能误混；损失权重变化不改变推理参数；真实REFHead训练/评估及前缀输出走通。
+连同v1–v6、初始化/恢复、BCEM/Grab/几何和可选分支，共274项相关CPU检查通过。
+未启动正式训练或全量GPU性能实验，不能据此宣称v7性能提升。
+
+## v5训练与评估统一的融合权重倍率（2026-11-30）
+
+配置项`birs_beta_multiplier = 1.0`传入`model.head.birs.beta_multiplier`。
+v5训练和评估前向均使用：`z_final = z_CRS + (β × beta_multiplier) × d`。
+目的是控制反事实残差参与融合的强度；不改变参考选择、聚类或候选前缀的规则。
+训练时不同倍率可通过梯度改变后续学到的表示；测试时只改变固定分数的融合强度。
+倍率1保持旧结果，倍率0关闭残差（保留原候选前缀），倍率2/5/10分别放大相应倍数。
+训练的融合BCE使用放大后的logit，梯度通过乘法传到β和关系评分器，原CRS BCE的权重不变。
+倍率不是loss权重，不会直接乘原CRS或检测损失；倍率0也会关闭残差路径的训练梯度。
+该值不写入state_dict、不计入策略签名，无新增参数，旧配置缺省为1，旧权重可严格加载。
+它保存在实验配置中；恢复训练应保持同一倍率，改变倍率属于改变训练设置，而不是无损续训。
+这不是`max_strength`：复测旧模型必须保留其原有`max_strength`，不能通过修改上界来代替倍率。
+v6概率门控融合不使用此v5参数，其他版本保持原流程。
+
+命令行覆盖应使用`--cfg-options model.head.birs.beta_multiplier=10`，
+而不是仅覆盖顶层`birs_beta_multiplier`（配置文件执行后字典不会自动重新求值）。
+仅测试旧权重也可覆盖倍率，不需要重新训练；正式倍率应在val选定后锁定再测test。
+
+## 当前v5可选配置：置信度过滤、最近最多4个参考、三项关系编码（schema15）
+
+更新：2026-11-29。仅扩展v5参考检索/关系输入，**仍是v5的差值logit残差与联合训练**，
+没有引入v6独立事实BCE、辅助排序损失或候选门控。当前总开关若仍为v6，本节配置不会自动启用。
+
+### 动机
+
+原最近8邻居可能包含低检测分的背景框及重复、无关证据。先按前景置信度过滤，再取少量近邻，
+减少不可靠参考；移除显式逐元素乘积简化关系输入，但保留文本稀疏加权，让模型选择有用参考。
+这是待验证修改，不保证过滤后能保留描述中的真正参考物，也不保证性能提升。
+
+### 配置与完整数据流
+
+```python
+birs_version = "v5"
+# 以下位于v5的birs字典：
+neighbour_topk = 4
+reference_confidence_threshold = 0.2
+use_pair_product = False
+```
+
+1. BEiT-3/SimFPN/检测decoder正常产生Q个候选（未开检测Top-K时通常Q=256），经可选Grab/BCEM
+   得到候选特征`[B,Q,256]`，CRS输出`[B,Q,1]`。原检测器监督不变；这些步骤仍由各自开关控制。
+2. 候选特征聚成8簇，取CRS前3个候选所属簇；在前32个排名里找到最远的同簇候选，将它之前的
+   所有排名纳入连续前缀，至少5个、最多32个。不是只保留某一簇，也不是固定Top4。
+   用`target_valid[B,K]`处理batch补齐，K为所选前缀的batch最大长度。
+3. 参考来自pre-BCEM decoder特征经过refer_adapter，检测Top64后IoU≥0.8去重，不回填。
+   用检测前景概率严格>0.2过滤，再对每个目标排除自身及任何IoU>0的框，按中心距离取最近最多4个。
+   每个目标参考不同，合法数量0–4，无距离半径、不补齐；参考之间不是严格零重叠。
+4. 每个候选/参考分别256→128；方向与距离3维经几何MLP→128。
+   拼接`[候选128;参考128;几何128]`形成`[B,K,H,384]`，**不含候选×参考**。
+   关系MLP(384→128)、GELU、LayerNorm得到`[B,K,H,128]`。
+5. 关系token作为Query读取完整文本token（文本256→128），经交叉注意力、残差和LayerNorm，
+   仍为`[B,K,H,128]`。Linear(128,1)产生参考权重logit，masked sparsemax分配权重，
+   加权求和得到`[B,K,128]`关系证据。保留稀疏加权，**不是取最大值**。
+   `allow_null=False`：有合法参考时不能主动选null，但可以将部分参考权重置零；无参考走安全空证据。
+6. 拼接`候选128+非padding文本均值128+关系证据128`，支持MLP(384→128→1)产生事实支持A。
+   固定目标、参考特征及参考集合，只循环交换“参考—相对几何”的对应关系，默认2组对照，
+   用同一套关系编码/文本读取/稀疏汇聚/支持MLP产生C，计算`d=A-mean(C)`。
+7. 最终logit为`z_final=z_CRS+β*d`；β是全局可学习标量，不是v6候选级概率门控。
+   当前v5配置保留原`initial_strength=0.5,max_strength=2.0`，本次未改；归档20261125实验初值为0.1，
+   若要以该实验为对照，应明确设置同样的0.1，避免同时改变其他因素。
+   v5要求至少2个合法参考才能产生可交换分差；只有0/1个时d和残差为0，保留原CRS分数。
+8. 仅连续自适应Top-N输出重排序结果，未进入前缀的候选不输出；但两项定位BCE仍监督全部有效候选。
+
+### 损失与梯度
+
+保持原v5口径：原检测损失不变，CRS BCE×1、融合后BCE×0.5；使用原Hungarian refer标签，
+不是v6的IoU分段标签。不增加独立事实BCE、CF排序或gate损失。
+`detach_inputs=False`仍为默认配置：融合BCE既更新关系评分器、β，也能更新CRS及前序特征；
+聚类、参考检索及预测框转几何的离散/截断路径不因此变为可微。没有v6的20轮延迟或强制梯度隔离。
+
+### 日志
+
+v5训练日志跟随原`log_interval`（当前50），每50个iteration和epoch最后一个iteration打印一条原训练日志，
+在同一行增加`birs_corrected_count: X, birs_harmed_count: Y, birs_batch_samples: N`，
+不再每个iteration单独输出BIRS日志。
+以同次前向的原CRS和v5最终排名比较Top1 IoU≥0.5是否正确；不同正确框之间换位不算改对/改错。
+X/Y/N是当前全局batch的整数计数，DDP先求和，不是累计均值、不是整轮总数，也不是与独立BASE比较。
+loss与计数使用同一原日志频率，训练不增加模型前向，仅增加3个小计数归约。
+验证/最终测试仍报告原有最终输出的Top1/Top5/mIoU，不增加v5逐样本审计或额外推理。
+本次计数/DDP求和与日志测试检查未改变原loss数值，并验证log_interval=2、共3次iteration时，
+仅在第2和最后第3次输出各自当前batch的整数计数，不输出第1次，不将计数平均。未启动正式训练。
+
+### 兼容与实验启动
+
+旧v5配置缺省阈值None、`use_pair_product=True`，仍为最近最多8个、四项512维输入及原schema6/7；
+旧权重按归档配置可测试。本节新版为schema15，三项384维输入和检索策略严格校验，不能直接resume
+旧v5训练权重。不修改v6的参考、编码、损失或策略签名；v3等其他版本不受影响。
+只更新了v5配置分支，没有自动更换当前`birs_version`、work_dir或用户的加载路径。
+启用v5训练时务必将当前v6专用`birs_restart_resume_from=None`，该入口明确只支持v6；
+从头复现实验还需将其他resume/finetune/load入口设None，并对齐BCEM、teacher、初始β和batch设置。
+
+验证：73项相关CPU回归通过，随后新增的v6归档逐值对照也通过，共74项不同检查。
+新v5专项8项覆盖先过滤再取近邻、最多4个/重叠排除、三项输入、分块前向/联合梯度、0/1参考回退、
+旧配置数值兼容与混用拒绝、非法参数，以及共享实现调整后v6策略摘要/分数/注意力/损失与
+20261129_001324归档实现逐值一致。未启动正式训练。
+
+## 当前v6：事实关系定位、反事实可靠性门控与融合（schema=14）
+
+更新：2026-11-28。仍为`ProbabilityBindingResidualScoring`，旧配置及关闭BIRS的路径保留。
+以下当前方案优先；后文schema8–10保留为历史实验说明，不代表当前工作配置。
+
+### 动机与改动目的
+
+对第35轮旧v6的512条均匀Val诊断发现，关系分差有弱区分度，但并非稳定的目标身份量。
+真实支持与打乱支持没有各自的直接定位监督；差值接近0经sigmoid成为0.5，又被等权融合，
+会把大量CRS低分干扰物抬高。因此，先训练真实场景的关系定位能力，反事实仅做辅助，不先假设
+它已经是可与CRS互换的概率。当前按要求保留最终融合，但不再固定各占50%，也不使用分差概率融合。
+
+### 做法及数据流
+
+1. 原BEiT-3/SimFPN/检测decoder/可选Grab和BCEM/CRS完全沿用既有配置。
+   CRS输出`[B,Q,1]`，原CRS BCE保持原计算、原标签、原候选范围和原权重。
+2. 沿用聚类自适应Top-N：8簇，CRS前3个种子，N在5–32内；batch对齐为K个槽位。
+   保留`target_valid[B,K]`和原query ID，不向预测集合插入GT。
+3. 保留pre-BCEM参考池：检测置信度Top64后按IoU≥0.8去重，不回填；过滤检测置信度≤0.2的框，
+   排除自身及与目标正面积重叠的框，每目标按中心距离取最近最多4个参考。
+   筛选顺序是**置信度过滤后再取最近**，不是先取4个再删低分框。检测置信度是分类头
+   softmax前景类概率，不是CRS分数；不用GT或其他标注。参考之间仍只做IoU≥0.8去重，
+   不保证彼此零重叠。距离按图像短边等比例坐标计算，不设置最大距离半径。
+   合法参考池数量在0–4之间、不足不补齐；文本引导的sparsemax还可进一步将部分参考权重置零，
+   因而实际有贡献的参考数可少于4。但没有额外“预测数量”的头，足够合法参考时仍会取满4个。
+   无合法参考时回退CRS，只有1个时可做事实定位/门控，至少2个才参与反事实辅助。
+   目标、参考、文本、CRS分数以及框进入BIRS前全部detach；前序继续正常训练，不是冻结BASE。
+4. 目标/参考256维投影到128维，方向距离几何3维投影到128维。
+   当前`use_pair_product=False`：每个候选—参考组合只拼接`[目标128;参考128;几何128]`，
+   形成`[B,K,H,384]`，不再加入目标与参考的逐元素乘积。经过Linear(384,128)、GELU、
+   LayerNorm得到`[B,K,H,128]`，H≤4（batch内可用mask补齐）。
+   每个关系token作为Query读取完整文本token（Key/Value），经残差与LayerNorm仍为128维。
+   Linear(128,1)给每个参考产生权重logit，用masked sparsemax得到参考权重，
+   加权求和形成`[B,K,128]`关系证据。**保留稀疏加权，不取最大值**；
+   多个参考可共同参与，部分权重可为0。拼接目标128、非padding文本token均值128、关系证据128，
+   经支持MLP(384→128→1)得到真实支持`A[B,K]`。只有关系编码器的输入从512减到384，
+   最终支持MLP本来就是384输入，不受此次修改影响。至少1个合法参考即可训练事实定位。
+5. 保留原几何循环交换，不换特征、不换目标；同一评分器产生`C[B,K,P]`，P默认2。
+   至少2个合法参考才参与反事实辅助。分差`d=A-mean(C)`不再独立做BCE，也不作为推理概率，
+   而是作为候选级可靠性门控的一项输入。只有一个参考时d=0，不虚构反事实证据。
+6. 事实独立得分为`sigmoid(A)`，与截断梯度的CRS概率做可学习融合：
+
+   $$g_j=\sigma\!\left(\operatorname{MLP}_{3\to16\to1}
+   ([\operatorname{sg}(A_j),\operatorname{sg}(d_j),\operatorname{sg}(z_j^{CRS})])\right),$$
+   $$p_j^{final}=(1-g_j)\,\operatorname{sg}(p_j^{CRS})+g_j\,\sigma(A_j).$$
+
+   MLP采用Linear(3,16)、GELU、Linear(16,1)，输出层权重置零、bias初始化为logit(0.05)，
+   初始每个候选保留95%的CRS概率。这个初值不是不下降的保证。门控输入全部截断梯度，
+   后续通过两路定位误差的相对优劣学习，而非仅由融合BCE间接学习。
+   至少一个合法参考才融合；无参考候选保留原CRS概率。实现用float32的logsigmoid/logaddexp计算
+   稳定融合logit，避免极端概率被clamp截断梯度。无外部模型、无GT参与推理，不增加第二套评分器。
+
+### 训练损失与梯度
+
+`L_total = L_BASE + 1.0 L_factual + 0.1 L_cf_aux + 1.0 L_fusion + 0.1 L_gate`，默认系数均可在配置修改。
+
+- `loss_birs_factual`：对选中且有参考的预测候选，用唯一refer GT算IoU；严格>0.5为正、严格=0
+  为负，0<IoU<=0.5忽略。按该图合法正负候选自然数量平均BCE，再按全局有效图像平均。
+  不再将正负两组各占一半，避免人为构造50%目标先验；但该概率仍条件于Top-N检索池，不能宣称
+  已在全候选中完成概率校准。没有合法正例或负例时跳过，不把未召回目标的图强制当作全负样本。
+- `loss_birs_cf`：只在能交换的预测候选中取上述正例，以及CRS最高的最多8个合法零IoU负例。
+  计算`mean softplus(d_negative - d_positive)`，按每图全部正负对平均，再按全局有效图像平均。
+  它只辅助区分目标和困难干扰物，不强制每个打乱都让分数下降，不额外加入绝对正间隔。
+  该项仍有“目标对绑定破坏更敏感”的弱假设，所以保留较小系数并须做关闭消融。
+- `loss_birs_fusion`：在与事实BCE相同的候选/IoU标签/有效样本上，对融合概率计算BCE，权重1。
+  计算该训练损失时将门控g也detach，**只更新事实评分器，不更新门控**。
+  没有新增Hungarian/IoU标签冲突；缺少合法正负对时同样跳过。CRS概率已经detach，不能改变CRS。
+- `loss_birs_gate`：在同样的有效图像/候选/IoU标签上，计算两路截断梯度的逐候选BCE误差：
+
+  $$e_j^{CRS}=\operatorname{BCELogit}(\operatorname{sg}(z_j^{CRS}),y_j),\quad
+  e_j^{rel}=\operatorname{BCELogit}(\operatorname{sg}(A_j),y_j),$$
+  $$t_j=\mathbb{1}[e_j^{rel}<e_j^{CRS}],\quad w_j=|e_j^{CRS}-e_j^{rel}|,$$
+  $$L_{gate}=\frac{\sum_j w_j\operatorname{BCELogit}(\ell_j^{gate},t_j)}{\sum_j w_j}.$$
+
+  关系分数更符合GT时鼓励打开，否则鼓励关闭；两路误差完全相同时权重为0，不给任意标签。
+  分子分母按DDP全局有效候选归一化，不按每图正负各半；全无权重时安全返回0。
+  该损失只训练门控，标签、权重、输入都detach，不能通过改变评分器来取巧。
+  这是候选级定位可靠性监督，不等价于整图Top1改对/改错监督，无法保证每次重排净收益为正。
+- 不再计算旧分差独立BCE、旧等权融合BCE或旧融合排序损失。当前融合监督只针对事实概率的可学习融合。
+- 新增损失全部只更新BIRS。模块强制`isolate_upstream=True`、`detach_inputs=True`并分组裁剪；
+  不可通过遗留False配置意外恢复联合梯度。原CRS BCE仍正常更新CRS及前序网络。
+- 同一份事实/对照前向服务四项新损失，不重跑主干或decoder；门控仅增加极小MLP。
+  事实/融合/CF按各自全局有效图像数归一化，门控按全局误差优势权重和归一化。
+  没GT/没参考/全padding/全退化框/无合法正负对安全跳过，保留零梯度参数连接。
+
+### 输出、评估与配置
+
+当前配置为：
+
+```python
+scoring_objective="factual"
+supervision_mode="iou"
+ranking_mode="fusion"
+factual_loss_weight=1.0
+cf_aux_loss_weight=0.1
+enable_factual_fusion=True
+fusion_loss_weight=1.0
+fusion_initial_probability=0.05
+fusion_gate_mode="candidate"
+gate_loss_weight=0.1
+neighbour_topk=4
+reference_confidence_threshold=0.2
+use_pair_product=False
+isolate_upstream=True
+```
+
+- `ranking_mode="fusion"`（当前默认）：自适应Top-N中按可学习融合概率排序，输出最终目标框；
+  无参考候选保留CRS分数，并与其他融合候选共同排序。整图无参考回退原CRS前缀。
+  原CRS BCE不变，融合损失只学习关系评分器，门控通过独立相对可靠性监督训练，不影响前序参数。
+- `ranking_mode="crs"`：旁路验证。最终框、分数、候选输出范围仍完全走原CRS；
+  BIRS正常训练，但不重排、不裁掉原输出候选。同次验证报告`CRS`、`BIRS-factual`、`output-crs`
+  各自Top1/Top5/mIoU，并额外打印事实排序相对CRS改对、改错、净变化。
+  最终输出的corrected/harmed为0是设计结果，不代表没有训练BIRS；看额外的factual统计。
+- `ranking_mode="factual"`：选中Top-N中按真实支持A排序，不用差值、不融合。具备参考的候选先按A
+  排序，缺参考的候选随后按原CRS顺序保留；整图无参考时回退CRS前缀。未训练模型保持原CRS回退。
+  不把两路未校准logit混在一起比大小。该模式改变候选输出/排名，不保证性能提升。
+- 三种输出模式使用同一训练目标/权重，可在测试配置中切换`model.head.birs.ranking_mode`，无需重训。
+  保持`enable_factual_fusion=True`及`fusion_gate_mode="candidate"`，不要为对照CRS而删掉门控参数。
+  输出模式不计入策略摘要；训练目标、损失系数、参考检索/几何、梯度隔离等仍严格校验。
+- 原最佳checkpoint选择/文件夹命名规则不改，均取实际输出模式的指标；当前默认按融合Top1选best。
+  若改为旁路则以CRS选best，
+  不是自动选事实评分最好的epoch；分析BIRS须查看每轮事实指标或相应epoch权重。
+- 新接口额外提供`birs_logits=A`、`birs_probability_mask`、`cf_eligible`、事实/对照支持和原分差，
+  以及`fusion_logits`、`fusion_training_logits`、`fusion_gate_logits[B,Q]`、`fusion_gate[B,Q]`便于审计。
+  后者在无参考/未选候选上为0。独立BIRS评估使用A，不误用raw_binding。
+  日志`birs_fusion_alpha`为合法候选门控的均值，不再是全局标量；`birs_gate_accuracy/positive`
+  为按误差优势加权的门控准确率/打开标签比例，`birs_gate_weight_sum`为监督权重总和。
+  四项新loss均输出；评估打印CRS、事实BIRS及融合结果和改对改错及有效候选平均门控。
+- `birs_start_after_epoch=20`仍表示第21轮启用。BASE第20轮续训入口继续支持，只扩展BIRS参数；
+  BCEM/Grab/teacher、图像尺寸、数据划分及原优化设置仍由用户保持一致。
+- 旧权重使用其归档配置（缺省`scoring_objective="difference"`），schema8–10前向与训练逻辑保留。
+  原事实无融合版缺省`enable_factual_fusion=False`仍保持schema11和旧参数布局。
+  缺省`fusion_gate_mode="scalar"`保留schema12全局alpha旧逻辑，含乘积的candidate模式为schema13，
+  当前三项拼接版为schema14。
+  新版拒绝直接resume旧标量/差值/无融合实验；从BASE初始化/续训新实验，
+  不覆盖既有权重。旧模型始终使用其匹配的归档配置测试。
+  新参考阈值也计入策略摘要，旧实验缺省`reference_confidence_threshold=None`时完全保持其旧参考池；
+  当前v5/v6配置均可使用>0.2、最多4个；旧v5及v1–v4默认不变。不要用新参考规则冒充旧模型的原实验设置。
+  旧v6缺省`use_pair_product=True`保留四项拼接及原权重形状；新版False使用schema14、三项拼接，
+  结构/策略严格校验。旧权重仍按原配置测试，不能直接resume到三项拼接版；可用前述未训练BIRS
+  重建入口，从旧第20轮前序权重初始化当前新BIRS。v3及旧v5仍保留乘积项，新v5支持去除；稀疏汇聚不变。
+
+### 从尚未启用BIRS的旧实验续训当前v6（独立入口）
+
+新增配置`birs_restart_resume_from=None`，默认关闭，不改变任何旧加载入口。
+命令行等价为`--birs-restart-resume-from /路径/epoch_20.pth`。
+
+例如使用`PropVG-birs6/20261127_152555.../epoch_20.pth`：已核对源epoch=19（人类第20轮）、
+`head.birs.trained_steps=0`且无BCEM。可以设置：
+
+```python
+enable_bcem = False  # 源模型没有BCEM；不要只改顶层变量却保留model.head.enable_bcem=True。
+birs_restart_resume_from = "/media/vision/lzy/PropVG/work_dir/aerialvg/PropVG-birs6/20261127_152555+val_top1=61.54+val_top5=80.11+val_miou=53.85+test_top1=61.74+test_top5=80.22+test_miou=53.93/epoch_20.pth"
+base_birs_resume_from = None
+birs_start_after_epoch = 20
+```
+
+目的：跳过已经完成的前20轮，但不把旧差值评分器/旧融合策略的权重带入新v6。
+加载时只在内存中移除旧`head.birs.*`及对应优化器槽位，源文件不变；按名称迁移前序Adam状态，
+严格恢复前序参数/缓冲区、参数组LR和scheduler，插入当前新初始化的BIRS（含新门控），
+新BIRS优化器状态为空。epoch进度保留，第21轮执行新版BIRS，不会再次等待20轮。
+沿用runner对旧scheduler保存时机的修正；总轮数仍为max_epoch，不额外重设预热或学习率。
+本次best指标清零、独立选best，不复制旧实验best。
+
+安全检查：源必须有完整训练状态和`trained_steps=0`；已训练、缺失计数、NaN等情况明确拒绝。
+除BIRS外模型结构和优化器参数组/名称顺序必须匹配，不能用这个入口偷偷增加BCEM或改变CRS。
+BCEM/Grab没有参数变化的行为设置、teacher、训练划分、图像尺寸等仍需人工保持一致，权重无法
+验证全部实验条件。只支持`use_fp16=False`。不恢复完整RNG/数据加载器状态，不保证跨进程逐位复现。
+
+与`base_birs_resume_from/resume_from/finetune_from/load_from`互斥。以后恢复这次新实验时，
+先把`birs_restart_resume_from=None`，再使用正常`resume_from`匹配新配置。
+旧BIRS曾参与训练的晚期checkpoint被此入口拒绝，避免把受旧分支训练影响的模型当作未启用基线。
+
+验证（2026-11-29）：7项新增CPU专项覆盖前序下一次Adam更新一致、新分支参数与动量重建、
+旧参数槽位删除、DDP名前缀、源checkpoint不被修改、缺字段/已训练/结构不匹配/AMP等拒绝。
+另外已实际在CPU构建当前完整模型（BCEM=False）并加载上述真实epoch_20.pth，严格恢复成功，
+下一轮为21、BIRS可激活、新BIRS优化器状态为空；恢复的三组LR为[4e-5,4e-4,4e-4]。
+未做正式训练或GPU性能评估，源权重文件未修改。
+
+### 尚未解决的边界
+
+三项关系编码更新检查（2026-11-29）：65项相关CPU测试通过，新增5项专项验证三项拼接的
+精确输入/维度、稀疏加权公式与无效参考mask、checkpoint分块前向反传、旧版True路径逐值一致、
+以及真实head新增损失后前序梯度和一次Adam更新仍与BASE一致。未启动训练。
+
+参考池更新检查（2026-11-29）：61项不同CPU检查通过（60项相关回归及1项补充真实前向检查）。
+6项参考筛选专项覆盖严格>0.2、先过滤再取近邻、最多4个、自身/重叠排除、零参考回退及反传、
+旧版无阈值行为与策略摘要、非法参数；真实前向导出的有效参考均满足阈值且不超过4个。
+未启动正式训练，数量稀疏性和性能收益仍需实验验证。
+
+真实支持直接监督能否学到有效关系仍需新训练验证；目标特征已经包含上下文，不可把两阶段简单等同于
+纯外观/纯关系。无关系描述、多解标注、参考漏检、预测框不准、稀疏读取塌缩、Top-N之外不可召回等
+问题仍存在。反事实交换不等于严格因果识别。本版不承诺提升，也不会自动搜索test融合权重。
+门控可能学得接近0，表示关系分支当前无益，不强制它打开；也可能仅依赖A和CRS而忽略d。
+事实概率仍条件于候选池，融合BCE也不构成完美校准保证。5%初始化不能保证不改错，必须比较净纠正量。
+必须做同预算的门控去d、打乱d消融，并比较净纠正数/Top5损失，才能证明反事实信息有独立价值。
+不能把单个候选BCE优劣直接视为整图排序改善；训练/测试候选分布变化及动态标签仍是潜在局限。
+
+候选门控版验证：278项相关CPU回归通过，随后补充的“帮助时打开、伤害时关闭”方向测试也通过
+（共279项不同测试；门控专项7项全部通过）。覆盖门控/评分器/前序梯度边界、精确融合公式、
+优势权重及DDP归一化、误差相同时无门控监督、无参考回退、输出模式切换和评估平均门控统计。
+真实head全部新增损失反传后，前序梯度、独立裁剪及一次Adam更新与BASE逐值一致。
+这是CPU逻辑回归，不是多GPU实训或性能提升证明，未启动正式训练。
+
+此前标量融合验证：272项相关CPU回归通过，额外6项融合专项覆盖精确概率公式、极端logit、无参考回退、
+alpha在帮助/伤害情形下的梯度方向、融合BCE对BIRS和alpha有梯度但对前序无梯度、三种输出模式
+共享权重与训练目标、DDP归一化/空监督，以及真实head加入全部融合损失后前序梯度和一次Adam更新
+与BASE逐值一致。评估额外打印和记录alpha；未启动正式训练或GPU性能评估。
+
+此前无融合事实版验证记录：266项相关CPU回归通过。新增8项事实版测试覆盖事实BCE/辅助公式、单参考可训练但不算CF、
+空GT/无参考/全padding/无效框、分布式归一化、GT不参与推理、两种输出模式权重切换、事实评估及
+改对改错审计、新训练循环采集损失并记录训练状态。真实REFHead旁路输出、原任务损失、前序全部梯度
+及裁剪后一次Adam更新与BASE逐值一致。旧v6和v1–v5及其他保留模块包含在回归中。
+仅做CPU逻辑检查，未启动正式训练或GPU性能评估。
+
+## 历史v6：独立分差概率监督与等权融合（schema8–10，仅供复测）
+
+更新日期：2026-11-28。实现：`propvg/models/heads/binding_residual_v6.py`，
 `ProbabilityBindingResidualScoring`。v6独立接入，保留v1–v5、BCEM、Grab及关闭BIRS时的旧流程。
 v5仅提取一个可覆写的融合函数，历史公式、参数、策略摘要、初始化与训练损失不变。
+
+2026-11-27训练修正：当前配置显式使用`supervision_mode="iou_balanced"`、
+`separate_gradient_clip=True`、`start_after_epoch=20`。两个新增监督统一为IoU标签，独立BCE正负组均衡；
+BIRS参数与前序参数分别裁剪；前20轮完全不执行BIRS，第21轮起训练和融合。
+早期v6不含这三个配置项时仍保留原schema=8语义，以便复测`20261127_104545`等已有权重。
+修正版使用schema=9，不应直接resume前一轮失效的v6实验；其权重仍可配归档配置正常测试。
+
+**2026-11-28强隔离修订（当前配置，schema=10）：** `isolate_upstream=True`。
+所有CRS之后的新增损失（包含最终融合BCE）只能训练BIRS，不能回传CRS、BCEM、Grab、检测器或BEiT-3。
+该策略在模块内部强制输入detach和分组裁剪，不能被遗留`detach_inputs=False`覆盖。
+REFHead保留BASE原始`loss_refer`计算，不再用BIRS提供的CRS BCE替换它。v1–v5逻辑不变。
+旧v6配置不含此字段时维持原schema8/9语义，专供历史复测；旧权重仍用各自归档配置测试。
+新隔离实验应从BASE初始化/续训，而不是直接恢复已被联合训练改变的v6 checkpoint。
 
 ### 1. 动机与边界
 
@@ -66,19 +520,24 @@ v6保留原关系构造，把关系分差直接作为独立定位logit，使用r
 
 ### 3. 损失：保留旧BCE，新增独立BCE和最终排序
 
-完整任务仍包含原检测等损失。定位部分为：
+完整任务仍包含原检测等损失。BIRS启用后的定位部分为：
 
 $$L_{loc}=w_{refer}L_{CRS}+0.5w_{refer}L_{final}
-          +0.1L_{independent}+0.1L_{rank}.$$
+          +\lambda_{ind}L_{independent}+\lambda_{rank}L_{rank}.$$
 
-上述0.1是配置中的损失权重，不是融合权重；默认`w_refer=1`。原CRS BCE不重复叠加，
+上述λ是配置中的损失权重，不是融合权重；当前工作配置两者均为0.5，保留用户已有设置；
+构造函数兼容缺省为0.1。默认`w_refer=1`。原CRS BCE不重复叠加，
 由原`loss_refer`位置承接；原最终BCE系数0.5保持。若修改`final_mix`或两个新权重，以配置为准。
 
-- **原CRS BCE**：所有有效候选，沿用原Hungarian匹配产生的refer标签及原样本有效性判断。
+- **原CRS BCE**：当前隔离版保留BASE原始概率BCE、候选范围、标签、归约与权重，不由BIRS替换。
+  历史联合v6则沿用BIRS封装的有效候选BCE和原样本有效性判断。
 - **最终BCE**：所有有效候选，使用最终融合logit；Top-N之外仍保留CRS得分与原完整监督。
-- **独立BIRS BCE**：直接用相同refer标签监督d，绕过CRS及融合。
-  只在选中、有效、能交换的候选中计算；该集合没有Hungarian正候选的样本跳过，避免只有负例。
-  每图对有效候选平均，再对全局有效样本平均。不使用teacher或参考物GT。
+- **独立BIRS BCE（修正版）**：直接用唯一refer GT计算IoU，IoU严格>0.5为正、严格=0为负，
+  0<IoU≤0.5忽略，与新增排序项完全一致。只在选中、有效、能交换的候选中计算；
+  缺少合法正例或负例时跳过，不要求Hungarian匹配query必须在Top-N。
+  每图使用`(mean(positive BCE)+mean(negative BCE))/2`，避免几十个负例主导一个正例；
+  再对全局有效图像平均。该分支绕过CRS/融合，不使用teacher或参考物GT。
+  旧`supervision_mode="legacy"`继续使用最初v6的Hungarian BCE，专供历史复测。
 - **最终排序损失**：只通过唯一refer GT，选择IoU严格大于0.5的正候选，以及IoU严格等于0的负候选；
   中间区域忽略。在具备交换资格的Top-N内，取CRS分数最高的最多8个合法负候选，计算：
 
@@ -89,43 +548,100 @@ $$L_{loc}=w_{refer}L_{CRS}+0.5w_{refer}L_{final}
   正候选已领先时该项仍有梯度但逐渐减弱；排序错误时推动纠正，也覆盖原Top-1正确的保护场景。
   没有合法正负对时跳过，不向候选集合插入GT框。准确率评估仍沿用IoU≥0.5，不改原指标定义。
 
-旧Hungarian BCE只指定匹配query，新排序按几何IoU定义，可能将其他覆盖目标的query视为排序正例；
-这两套监督并不完全一致，是保留原BCE兼容性后的已知限制。独立BCE不等于严格概率校准或唯一参考物识别。
+修正版不再让同一个正确覆盖框在两个新增损失中分别被标成负/正；但原CRS/最终BCE仍保留单Hungarian
+标签，因此旧目标与IoU目标之间仍有差异，不能声称全部任务监督完全一致。均衡BCE也不等于真实先验下
+的概率校准，独立分支不是唯一参考物识别器，等权融合仍可能在BIRS判别不足时改错。
 多卡按全局有效样本数归一化；某rank完全无新增监督时保留参数零梯度连接，避免DDP悬挂/unused问题。
 
-### 4. 梯度：旧联合训练保留，新监督仅训练BIRS
+### 4. 梯度：当前版所有新增监督仅训练BIRS
 
 | 损失 | 前序特征网络 / CRS | BIRS评分器 |
 |---|---|---|
 | 原CRS BCE | 原样更新 | 无 |
-| 原最终BCE | 保留原可导路径 | 更新 |
+| 原最终BCE | 不更新 | 更新 |
 | 独立BIRS BCE | 不更新 | 更新 |
 | 新最终排序 | 不更新 | 更新 |
 
-实现上有一份普通BIRS前向用于原最终BCE；训练时再用detach后的目标/参考/文本特征及CRS分数运行
-同一评分器，产生`auxiliary_birs_logits`与`auxiliary_final_logits`供两个新增损失使用。
-两份前向共用参数，不构建第二套网络；确定性选择和交换相同，并检查候选/参考ID一致。
-只detach输入，不能detach分差本身，否则评分器无法学习。评分器当前attention dropout=0，避免配对随机差异。
-额外成本是一次BIRS读取，不重跑BEiT-3、SimFPN、检测decoder、BCEM或CRS；测试不需要此辅助前向。
+当前`isolate_upstream=True`时，对目标/参考特征、文本、检测框/分数以及CRS概率/logit统一detach，
+再进行BIRS聚类、关系打分和融合。最终BCE、独立BCE、排序损失共享这一份BIRS计算图；不再需要
+重复的detached辅助前向。只detach输入，分差和BIRS网络输出仍可导，因而评分器仍能学习。
+保留未detach的原始CRS logit仅用于历史接口兼容；REFHead丢弃BIRS封装的CRS损失，
+使用调用BIRS之前已算好的BASE BCE。新增损失不能沿原始CRS logit漏回前序。
 
-`detach_inputs=False`保留上述旧联合梯度；显式设True时沿用旧开关，普通BIRS输入特征也停止梯度，
-但原CRS BCE仍保留其原训练路径。若要验证重排器而非联合特征收益，应另做截断/冻结消融。
+模块内部强制`detach_inputs=True`、`separate_gradient_clip=True`。分别对非BIRS参数和BIRS参数
+使用原`grad_norm_clip`，防止辅助梯度通过全局norm间接改变BASE更新。优化器参数组、学习率及
+原任务损失权重不变；此策略不是冻结BASE：BASE仍正常受到原检测/定位/其他原有任务监督。
+
+历史`isolate_upstream=False`/缺省路径完全保留：普通BIRS前向用于最终BCE，独立前向用于两个
+辅助损失；`detach_inputs=False`时最终BCE仍联合回传。该路径只用于复测原schema8/9实验。
+当前隔离策略不保证BIRS融合能改善推理，只保证新增损失不破坏前序梯度；独立BIRS的能力不足、
+最终单Hungarian BCE与辅助IoU标签差异、等权融合和Top-N筛选的风险仍存在。
+
+### 4.1 前20轮原模型，第21轮开始BIRS
+
+`birs_start_after_epoch=20`明确表示**完整等待20轮，首个启用轮次为21**，不是第20轮。
+0表示立即开启，不冻结原模型、不重置优化器，也不调整原学习率计划。
+
+- 等待阶段：跳过BIRS聚类、Top-N、参考检索、关系评分前向、融合及所有BIRS损失。
+  CRS仍按原路径评分并保留全部原候选；原检测、BCEM/Grab开关、原定位损失正常训练。
+  BIRS参数不产生梯度，Adam不为它执行更新；构建模块仍使用原fork_rng，不消耗主模型初始化随机流。
+- 激活阶段：使用本文v6修正监督和原概率均值融合，当前iteration改对/改错照常打印。
+  这只是延迟执行，不保证第21轮刚启用时性能不下降；评分器此时仍从自身随机初始化开始学习。
+- 模型`forward_train`已接收runner的0-based epoch，在head中写入BIRS的`training_epoch` buffer。
+  该buffer与`trained_steps`一起保存：早期最佳checkpoint单独测试仍走原CRS，已训练BIRS的晚期模型正常融合。
+  加载早期最佳权重会覆盖当前激活状态，不能错误沿用后续epoch状态。
+- 断点恢复后runner按恢复的epoch继续设置阶段，不重新等待20轮；`--finetune-from`则是新一轮训练计数，
+  若初始化权重本身已经训练20轮而希望立即训练BIRS，应设`start_after_epoch=0`。
+- 三路验证：修正版且已激活的AerialVG验证/测试，从同一次前向提取CRS、独立BIRS、融合排名，额外打印
+  各自Top-1/Top-5/mIoU及改对/改错/净纠正量，在线追踪同步记录；不重跑编码器或decoder。
+  独立BIRS只排有合法反事实证据的候选，整图无证据时退回CRS前缀并记录fallback。
+  原评估返回值、最佳模型选择、最终文件夹命名仍使用融合结果；等待阶段只输出原评估结果。
+  多卡统计额外结果时只归约小型计数；与原分布式评估一样可能包含sampler补齐的重复尾样本。
 
 ### 5. 配置、兼容与分析接口
+
+**从已训练20轮的BASE直接续训（新增入口）：**
+
+```python
+base_birs_resume_from = "/绝对路径/BASE/epoch_20.pth"
+birs_start_after_epoch = 20
+```
+
+也可命令行追加`--base-birs-resume-from /绝对路径/BASE/epoch_20.pth`。
+与`resume_from/finetune_from/load_from`互斥。保留BASE的epoch、已有参数Adam动量、参数组学习率和
+scheduler状态，从第21轮继续；仅新增BIRS参数随机初始化且Adam状态为空。总轮次仍由`max_epoch`
+决定（36表示继续21–36，共16轮），不是额外训练36轮。没有重设学习率或预热计划。
+原BASE最佳指标不沿用、不复制BASE的best权重；本次实验独立选择最佳融合模型。
+后续恢复这次BIRS实验时，先将`base_birs_resume_from=None`，再使用原`resume_from`并匹配配置。
+
+安全边界：源文件必须是完整训练checkpoint，含`epoch/optimizer/optimizer_param_names/scheduler`，
+不能使用纯权重；源不得已有BIRS。除新增BIRS外，模型参数/缓冲区名称与形状及优化器参数组顺序
+必须完全一致，BCEM/Grab等结构设置需匹配，不允许缺失旧权重后随机补齐。当前不支持Apex FP16
+参数扩展，使用`use_fp16=False`。相同结构但不保存在权重中的配置（teacher、图像尺寸、数据划分、
+采样策略、损失权重等）仍须自行保持一致。未恢复BASE当时的完整RNG/数据加载器状态，因此不声称
+与不间断训练逐位一致；保留的是模型、优化器和学习率进度。
+
+该入口新增8项CPU检查，覆盖Adam状态按名称迁移、新参数无动量、下一步BASE更新逐值一致、
+三参数组/空组、分布式保存名前缀、源checkpoint不被修改，以及结构/优化器/FP16错误拒绝。
+包含原训练与评估关闭路径的254项相关CPU回归通过；未启动正式训练或真实GPU续训。
 
 在`configs/aerialvg/PropVG-aerialvg.py`设置：
 
 ```python
 enable_birs = True
 birs_version = "v6"
+birs_start_after_epoch = 20  # 第21轮才启用；0=立即开启。
 ```
 
-版本块提供`independent_loss_weight=0.1`、`ranking_loss_weight=0.1`、`ranking_negative_topk=8`；
-均可改为0权重做消融。其他模块/数据/teacher/几何模式/工作目录不自动改变。
-当前默认仍是`enable_birs=False`、`birs_version="v5"`，不会替用户启用新实验。
+版本块保留当前用户的`independent_loss_weight=0.5`、`ranking_loss_weight=0.5`、`ranking_negative_topk=8`；
+当前新增`isolate_upstream=True`强制所有CRS后新增损失与前序隔离；原CRS BCE权重不变。
+两个损失权重可设0做消融。新增`supervision_mode="iou_balanced"`、`start_after_epoch=birs_start_after_epoch`、
+`separate_gradient_clip=True`。其他模块/数据/teacher/几何模式/工作目录及用户选择的版本开关不自动改变。
 无需学习或指定融合系数，没有`initial_strength`/`max_strength`，也没有逐样本标准化。
 
-v6使用独立schema=8和策略摘要。旧v3/v5必须使用原版本配置测试，不能把旧权重当v6直接resume；
+原v6保留schema=8与原策略摘要；11月27日修正设置使用schema=9，包含监督/等待轮次/裁剪设置；
+当前强隔离版使用schema=10，额外记录隔离策略及强制detach，禁止误把旧联合权重当成新训练状态恢复。
+旧v3/v5或旧v6应使用各自原配置测试，不能把旧权重当新修正版直接resume；
 基线初始化新实验请使用已有`--finetune-from`流程。旧关闭配置不创建v6参数，不改变基线RNG或权重布局。
 
 接口保留原`raw_binding`、`paired`、`null`、`selected_support`、`selected_controls`、
@@ -144,10 +660,22 @@ v6使用独立schema=8和策略摘要。旧v3/v5必须使用原版本配置测�
   旧`summarize_birs_audit.py`的命令行主函数仍有历史实验专属解释，不要直接当v6报告使用。
 
 应验证：同checkpoint CRS/BIRS/融合三种排序，改对/改错、Top-5变化、独立概率校准、BIRS正负区分度；
-以及“原始独立BCE/新增排序/概率融合”各自消融。联合训练下原CRS不是独立BASE，不能把训练总收益
-全部算成推理重排收益。任意几何交换不一定破坏文本关系，本版未把每个打乱场景强行标为错误。
+以及“原始独立BCE/新增排序/概率融合”各自消融。历史联合训练下原CRS不是独立BASE，不能把训练总收益
+全部算成推理重排收益。当前隔离版从同一个BASE checkpoint分叉后可检查前序梯度/更新的一致性，
+但第三方CUDA非确定性仍可能导致不同运行的差异。任意几何交换不一定破坏文本关系，本版未把每个打乱场景强行标为错误。
 
 ### 6. 本次验证与未改动的问题
+
+2026-11-28强隔离版：258项相关CPU回归通过。新增4项专项检查覆盖强制detach/裁剪、三个新增损失
+分别及合计的上游零梯度、原CRS监督仍可导，以及真实REFHead与关闭BIRS的BASE在相同输入/随机状态下
+原任务损失、前序全部梯度、裁剪后的梯度和一次Adam更新逐值一致。BIRS参数本身仍有非零梯度。
+历史v6及v1–v5、BASE续训入口与其他保留模块均包含在回归中；未启动正式训练或GPU性能评估。
+
+2026-11-27修正监督与延迟执行后，240项相关CPU回归通过。新增8项检查覆盖第20/21轮边界、
+早期/晚期checkpoint阶段恢复、等待阶段真实head的损失及预测与BASE逐值一致、原始v6归档兼容、
+IoU正负组均衡及两个新增损失的上游梯度隔离、分组裁剪、三路评估及hook清理。
+同时覆盖BCEM前景避让、BIRS v1–v6、Grab、检测Top-K、关闭模块路径与训练/评估追踪。
+未启动正式训练；这些检查不代表性能已经提升，也不等于整个项目全部测试通过。
 
 `tools/test_birs_v6.py`共18项CPU专项检查，覆盖精确概率融合、极端logit、两个新增损失的上游梯度
 隔离、原最终BCE的联合梯度、全候选BCE原权重、单一refer GT、有效参考mask、空/单参考、缺GT、
@@ -164,7 +692,7 @@ fixture显式设置`enable_birs=True`，不改变生产模型行为。
 
 ## 2026-11-24：仅方向与距离的3维几何编码
 
-当前AerialVG配置顶层`geometry_mode="direction_distance"`同时设置BCEM与BIRS；BIRS v1–v5均可接收此参数，其余版本规则不变。BIRS的几何对象是候选框中心到参考物框中心，不是BCEM的候选到背景采样段，也不是框边缘之间的距离。
+当前AerialVG配置顶层`geometry_mode="direction_distance"`同时设置BCEM与BIRS；BIRS v1–v6的各版本配置字典均显式包含`geometry_mode=geometry_mode`，不再在版本选择后统一追加赋值，实际解析结果不变。BIRS的几何对象是候选框中心到参考物框中心，不是BCEM的候选到背景采样段，也不是框边缘之间的距离。
 
 令有效图像尺寸为$H\times W$，短边$S=\min(H,W)$，候选和参考物的像素中心分别为$c_i,c_j$：
 

@@ -43,7 +43,8 @@ def write_report(output, records, provenance):
     lines=["# BIRS 同模型原 CRS / 最终排序诊断", "",
            "样本 {}；split={}；epoch={}。".format(len(records),provenance["split"],provenance["checkpoint_epoch"]),"",
            "| 排序 | Top-1 | Top-5 | box mIoU |","|---|---:|---:|---:|"]
-    for label,values in (("原 CRS（同一联合训练模型）",old),("CRS+BIRS",new)):
+    final_label = ("输出（"+provenance['fusion']+"）" if provenance['fusion'].startswith(('none:','learned_factual')) else "CRS+BIRS")
+    for label,values in (("原 CRS（同模型）",old),(final_label,new)):
         lines.append("| {} | {:.4f}% | {:.4f}% | {:.4f}% |".format(label,values["top1"],values["top5"],values["miou"]))
     lines += ["", "改对 {}，改错 {}，净变化 {}；Top-1 变化 {:+.4f} 个百分点。".format(corrected,harmed,corrected-harmed,result["net_top1_points"]),
               "Top-1 query 改变 {} 个，其中改前改后都正确 {} 个，都错误 {} 个。".format(changed,result["both_correct_changed"],result["both_wrong_changed"]),"",
@@ -107,13 +108,20 @@ def main():
     model.cuda().eval()
     stage=model.head.birs
     if int(stage.trained_steps)<=0:raise RuntimeError("No supervised BIRS steps")
+    fusion_name = "equal_probability_mean" if stage.version=="v6" else "logit_residual"
+    if getattr(stage,'scoring_objective',None)=='factual':
+        fusion_name = ("learned_factual_probability_mean:" if getattr(stage,'enable_factual_fusion',False)
+                       else "none:")+stage.ranking_mode
     provenance=dict(experiment=str(experiment),checkpoint=str(path),checkpoint_epoch=epoch,
                     checkpoint_bytes=path.stat().st_size,checkpoint_mtime_ns=path.stat().st_mtime_ns,
                     imported_source=propvg.__file__,config_sha256=hashlib.sha256(config_path.read_bytes()).hexdigest(),
                     trained_steps=int(stage.trained_steps),
                     strength=(float(stage.max_strength*stage.strength_logit.sigmoid())
                               if hasattr(stage,"strength_logit") else None),
-                    fusion=("equal_probability_mean" if stage.version=="v6" else "logit_residual"),
+                    fusion=fusion_name,
+                    fusion_alpha=(float(stage.fusion_logit.detach().sigmoid())
+                                  if hasattr(stage,'fusion_logit') else None),
+                    fusion_gate_mode=getattr(stage,'fusion_gate_mode','scalar'),
                     batch_size=args.batch_size,physical_gpu=os.environ.get("CUDA_VISIBLE_DEVICES"),
                     configuration=dict(teacher=cfg.get("teacher"),enable_grab=cfg.get("enable_grab"),enable_bcem=cfg.get("enable_bcem"),
                                        img_size=cfg.get("img_size"),birs=dict(cfg.model.head.birs)))
@@ -126,7 +134,8 @@ def main():
         captured.update({key:result[key].detach().cpu() for key in wanted})
         # V3 keeps full logits for BCE but exports only its adaptive prefix.
         for key in ("output_mask", "candidate_mask", "target_indices", "target_valid",
-                    "birs_logits", "birs_probabilities", "birs_probability_mask"):
+                    "birs_logits", "birs_probabilities", "birs_probability_mask",
+                    "fusion_gate", "fusion_gate_logits", "fusion_logits"):
             if key in result:
                 captured[key] = result[key].detach().cpu()
 
@@ -164,7 +173,8 @@ def main():
                         boxes=detail["boxes"]*torch.tensor([w,h,w,h])
                         intersection=(torch.minimum(boxes[:,2:],target[2:])-torch.maximum(boxes[:,:2],target[:2])).clamp(min=0).prod(1)
                         iou=intersection/((boxes[:,2:]-boxes[:,:2]).clamp(min=0).prod(1)+(target[2:]-target[:2]).clamp(min=0).prod()-intersection).clamp(min=1e-6)
-                        actual=pred["ranking_logits"].reshape(-1).cpu().argsort(descending=True,stable=True)
+                        actual=pred.get("ranking_logits",pred['scores']).reshape(-1).cpu().argsort(
+                            descending=True,stable='ranking_logits' in pred)
                         torch.testing.assert_close(pred["boxes"][actual].float().cpu(),boxes[after],rtol=1e-5,atol=2e-3)
                         torch.testing.assert_close(pred["scores"].reshape(-1).cpu(),detail["final_logits"].reshape(-1)[final_valid].sigmoid(),rtol=1e-5,atol=1e-7)
                         row=dict(dataset_index=index,filename=meta["filename"],expression=sample["expression"],

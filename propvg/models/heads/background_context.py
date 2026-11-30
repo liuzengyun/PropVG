@@ -35,10 +35,13 @@ class BackgroundContextEnhancement(nn.Module):
                  use_gru=True, use_text_attention=True, use_sparse_selection=True,
                  learnable_gate=True, checkpoint_chunks=True, num_sectors=8,
                  sampling_mode="sector", num_rays=16, ray_lateral_offset=0.,
-                 geometry_mode="legacy"):
+                 geometry_mode="legacy", avoid_foreground=False):
         super().__init__()
         self.geometry_mode = geometry_mode
         self.position_dim = geometry_dimension(geometry_mode)
+        if not isinstance(avoid_foreground, bool):
+            raise ValueError("avoid_foreground must be a bool")
+        self.avoid_foreground = avoid_foreground
         if sampling_mode not in ("sector", "ray"):
             raise ValueError("sampling_mode must be 'sector' or 'ray'")
         if isinstance(ray_lateral_offset, bool) or not math.isfinite(ray_lateral_offset) or ray_lateral_offset < 0:
@@ -245,11 +248,125 @@ class BackgroundContextEnhancement(nn.Module):
         region_width = (span[..., None] * self.radial_edges.diff().float())[..., None].expand(shape)
         return points, weights, centers, sizes, bounds, region_width
 
-    def _sample_sectors(self, visual, boxes, image_sizes, pad_sizes, visual_mask):
+    @staticmethod
+    @torch.no_grad()
+    def _foreground_bank(boxes, classes, image_sizes):
+        """Original decoder confidence Top-64, no GT, threshold or NMS."""
+        if boxes.ndim != 3 or boxes.shape[-1] != 4 or classes.shape[:2] != boxes.shape[:2]:
+            raise ValueError("BCEM foreground boxes/classes must share original decoder indices")
+        if classes.ndim != 3 or classes.shape[-1] < 2 or boxes.shape[0] != image_sizes.shape[0]:
+            raise ValueError("BCEM foreground classes need foreground/background logits and matching batch")
+        boxes, classes = boxes.detach().float(), classes.detach().float()
+        confidence = classes.softmax(-1)[..., 0].masked_fill(~torch.isfinite(classes).all(-1), -float('inf'))
+        ids = confidence.argsort(dim=-1, descending=True, stable=True)[:, :min(64, boxes.shape[1])]
+        selected = boxes.gather(1, ids[..., None].expand(-1, -1, 4))
+        image_xy = image_sizes.flip(-1)[:, None]
+        center, size = selected[..., :2]*image_xy, selected[..., 2:]*image_xy
+        bounds = torch.cat((center-size/2, center+size/2), -1)
+        bounds = torch.minimum(bounds.clamp(min=0), image_xy.repeat(1, 1, 2))
+        valid = (torch.isfinite(selected).all(-1) & (size > 0).all(-1)
+                 & (bounds[..., 2:] > bounds[..., :2]).all(-1)
+                 & torch.isfinite(confidence.gather(1, ids)))
+        return bounds.masked_fill(~valid[..., None], 0), valid, ids
+
+    @torch.no_grad()
+    def _relocate_foreground_points(self, points, centers, sizes,
+                                    image_sizes, pad_sizes, feature_shape, foreground, foreground_valid):
+        """Nearest free point on the same radial line AND radial stage.
+
+        Ray/rectangle intervals are sorted into a union. Its complementary gaps
+        give the exact nearest feasible position, without a pixel-grid search or
+        candidate-by-candidate retry loop. A half feature-cell radial clearance
+        avoids relocating exactly onto a predicted boundary. No feasible gap ->
+        invalid point. Return the final positions, relocation validity and hits.
+        """
+        shape = points.shape[:-1]
+        if foreground.shape[1] == 0:
+            return points, torch.ones(shape, dtype=torch.bool, device=points.device), torch.zeros(shape, dtype=torch.bool, device=points.device)
+        b, n, directions, regions, samples = shape
+        origin = centers[:, :, None, None, None].expand_as(points).reshape(b, -1, 2)
+        relative = points.reshape(b, -1, 2)-origin
+        distance = relative.norm(dim=-1)
+        direction = relative/distance[..., None].clamp(min=1e-7)
+        parallel = direction.abs() <= 1e-7
+        safe = torch.where(parallel, torch.ones_like(direction), direction)
+
+        # Intersect each radial line with all exclusion rectangles.
+        lower = (foreground[:, None, :, :2]-origin[:, :, None])/safe[:, :, None]
+        upper = (foreground[:, None, :, 2:]-origin[:, :, None])/safe[:, :, None]
+        axis_inside = ((origin[:, :, None] >= foreground[:, None, :, :2])
+                       & (origin[:, :, None] <= foreground[:, None, :, 2:]))
+        near = torch.minimum(lower, upper)
+        far = torch.maximum(lower, upper)
+        near = torch.where(parallel[:, :, None], torch.where(axis_inside, -float('inf'), float('inf')), near)
+        far = torch.where(parallel[:, :, None], torch.where(axis_inside, float('inf'), -float('inf')), far)
+        entry, exit = near.amax(-1), far.amin(-1)
+        hit = foreground_valid[:, None] & (exit >= entry) & (exit >= 0)
+        blocked = (hit & (distance[..., None] >= entry) & (distance[..., None] <= exit)).any(-1)
+
+        size = sizes[:, :, None, None, None].expand_as(points).reshape(b, -1, 2)
+        own_exit = (size/2/direction.abs().clamp(min=1e-7)).amin(-1)
+        image_xy = image_sizes.flip(-1)
+        axis_image = torch.where(direction > 0, image_xy[:, None]-origin, origin)
+        image_exit = torch.where(parallel, torch.full_like(axis_image, float('inf')),
+                                 axis_image/direction.abs().clamp(min=1e-7)).amin(-1)
+        span = (image_exit-own_exit).clamp(min=0)
+        stage_low = self.radial_edges[:-1][None,None,None,:,None].expand(b,n,directions,-1,samples).reshape(b,-1)
+        stage_high = self.radial_edges[1:][None,None,None,:,None].expand(b,n,directions,-1,samples).reshape(b,-1)
+        epsilon = image_xy.amax(-1)[:, None]*torch.finfo(torch.float32).eps*16
+        stage_low = own_exit+span*stage_low+epsilon
+        stage_high = own_exit+span*stage_high-epsilon
+
+        # Avoid the bilinear feature-canvas border and rectangular padding.
+        cell_xy = pad_sizes.flip(-1)/points.new_tensor([feature_shape[1], feature_shape[0]])
+        canvas_low = cell_xy/2
+        valid_cells = torch.ceil(image_xy/cell_xy)
+        canvas_high = torch.minimum((valid_cells-.5)*cell_xy, image_xy)-epsilon
+        a = (canvas_low[:, None]-origin)/safe
+        z = (canvas_high[:, None]-origin)/safe
+        in_canvas = (origin >= canvas_low[:, None]) & (origin <= canvas_high[:, None])
+        a, z = torch.minimum(a,z), torch.maximum(a,z)
+        a = torch.where(parallel, torch.where(in_canvas, -float('inf'), float('inf')), a)
+        z = torch.where(parallel, torch.where(in_canvas, float('inf'), -float('inf')), z)
+        stage_low = torch.maximum(stage_low, a.amax(-1))
+        stage_high = torch.minimum(stage_high, z.amin(-1))
+
+        clearance = cell_xy.amin(-1)[:, None, None]/2
+        entry = (entry-clearance).masked_fill(~hit, float('inf'))
+        exit = (exit+clearance).masked_fill(~hit, -float('inf'))
+        entry, order = entry.sort(dim=-1, stable=True)
+        cumulative_exit = exit.gather(-1, order).cummax(-1).values
+        gap_low = torch.cat((stage_low[..., None], cumulative_exit), -1)
+        gap_high = torch.cat((entry, stage_high[..., None]), -1)
+        gap_low = torch.maximum(gap_low, stage_low[..., None])
+        gap_high = torch.minimum(gap_high, stage_high[..., None])
+        candidate = torch.minimum(torch.maximum(distance[..., None], gap_low), gap_high)
+        deviation = (candidate-distance[..., None]).abs().masked_fill(gap_low > gap_high, float('inf'))
+        nearest_distance, nearest = deviation.min(-1)
+        chosen = candidate.gather(-1, nearest[..., None]).squeeze(-1)
+        feasible = torch.isfinite(nearest_distance)
+        moved = origin+chosen[..., None]*direction
+        final = torch.where((blocked & feasible)[..., None], moved, points.reshape(b,-1,2)).reshape_as(points)
+        return final, (~blocked | feasible).reshape(shape), blocked.reshape(shape)
+
+    def _sample_sectors(self, visual, boxes, image_sizes, pad_sizes, visual_mask,
+                        foreground_boxes=None, foreground_valid=None):
         points, area_weights, centers, sizes, bounds, region_width = self._sampling_geometry(
             boxes, image_sizes, pad_sizes, visual.shape[-2:])
         b, n = boxes.shape[:2]
         image_xy = image_sizes.flip(-1)
+        relocation_valid = blocked = None
+        if self.avoid_foreground:
+            if foreground_boxes is None or foreground_valid is None:
+                raise ValueError("BCEM avoid_foreground requires the original decoder Top-64 exclusion bank")
+            points, relocation_valid, blocked = self._relocate_foreground_points(
+                points, centers, sizes, image_sizes, pad_sizes, visual.shape[-2:],
+                foreground_boxes, foreground_valid)
+            if self.sampling_mode == "sector":
+                # Sector quadrature uses r dr: update the radius of moved
+                # anchors while preserving untouched legacy weights exactly.
+                radius = (points-centers[:, :, None, None, None]).norm(dim=-1)
+                area_weights = torch.where(blocked, radius*region_width, area_weights)
         inside_image = ((points >= 0) & (points < image_xy[:, None, None, None, None])).all(-1)
         inside_box = ((points >= bounds[:, :, None, None, None, :2]) &
                       (points <= bounds[:, :, None, None, None, 2:])).all(-1)
@@ -264,6 +381,16 @@ class BackgroundContextEnhancement(nn.Module):
         center_valid = ((centers >= 0) & (centers <= image_xy[:, None])).all(-1)
         point_valid = inside_image & ~inside_box & (support >= 1 - 1e-6) & (area_weights > 0)
         point_valid &= ((sizes > 0).all(-1) & center_valid)[:, :, None, None, None]
+        if self.avoid_foreground:
+            point_valid &= relocation_valid
+            # Several blocked anchors can reach the same nearest free boundary.
+            # Count it only once; prefer unchanged anchors to relocated anchors.
+            tolerance = image_xy.amax(-1)[:,None,None,None,None,None]*torch.finfo(torch.float32).eps*32
+            same = (points[..., :, None, :]-points[..., None, :, :]).norm(dim=-1) <= tolerance
+            priority = blocked.long()*self.num_points+torch.arange(self.num_points, device=points.device)
+            earlier = priority[..., None, :] < priority[..., :, None]
+            duplicate = (same & earlier & point_valid[..., None, :]).any(-1)
+            point_valid &= ~duplicate
         counts = point_valid.sum(-1)
         valid = counts >= self.min_valid_points
         weights = area_weights.masked_fill(~point_valid, 0)
@@ -383,8 +510,10 @@ class BackgroundContextEnhancement(nn.Module):
         token_null = attention[..., -1:].mean(2)
         return context, selected[..., :-1], dense[..., :-1], token_sector, selected[..., -1:], dense[..., -1:], token_null
 
-    def _forward_chunk(self, visual, boxes, text_queries, text_valid, image_sizes, pad_sizes, visual_mask):
-        features, position, valid, coverage = self._sample_sectors(visual, boxes, image_sizes, pad_sizes, visual_mask)
+    def _forward_chunk(self, visual, boxes, text_queries, text_valid, image_sizes, pad_sizes, visual_mask,
+                       foreground_boxes=None, foreground_valid=None):
+        features, position, valid, coverage = self._sample_sectors(
+            visual, boxes, image_sizes, pad_sizes, visual_mask, foreground_boxes, foreground_valid)
         evidence, evidence_valid, transition_valid = self._encode_evidence(features, position, valid)
         return (*self._read_evidence(evidence, evidence_valid, text_queries, text_valid), valid, transition_valid, coverage)
 
@@ -399,7 +528,8 @@ class BackgroundContextEnhancement(nn.Module):
         enhanced = queries + correction
         return torch.where(can_use[..., None], enhanced, queries), gate
 
-    def forward(self, visual, boxes, queries, text, text_mask, img_metas, visual_mask=None):
+    def forward(self, visual, boxes, queries, text, text_mask, img_metas, visual_mask=None,
+                foreground_boxes=None, foreground_classes=None):
         b, n, channels = queries.shape
         if channels != self.hidden_channels or boxes.shape != (b, n, 4):
             raise ValueError("BCEM queries and normalized cxcywh boxes must share candidate indices")
@@ -408,6 +538,11 @@ class BackgroundContextEnhancement(nn.Module):
         if text.shape[1] == 0 or (text_mask is not None and text_mask.shape != text.shape[:2]):
             raise ValueError("BCEM needs a nonempty token axis and a matching text mask")
         image_sizes, pad_sizes = self._image_sizes(img_metas, visual)
+        bank = bank_valid = bank_indices = None
+        if self.avoid_foreground:
+            if foreground_boxes is None or foreground_classes is None:
+                raise ValueError("BCEM avoid_foreground needs original decoder boxes and foreground logits")
+            bank, bank_valid, bank_indices = self._foreground_bank(foreground_boxes, foreground_classes, image_sizes)
         if visual_mask is None:
             visual_mask = self._feature_mask(visual, image_sizes, pad_sizes)
         if visual_mask.shape != (b, *visual.shape[-2:]):
@@ -424,6 +559,8 @@ class BackgroundContextEnhancement(nn.Module):
         for start in range(0, n, self.chunk_size):
             args = (projected, boxes[:, start:start + self.chunk_size].detach(), text_queries,
                     text_valid, image_sizes, pad_sizes, visual_mask)
+            if self.avoid_foreground:
+                args += (bank, bank_valid)
             if self.checkpoint_chunks and self.training and torch.is_grad_enabled():
                 chunks.append(checkpoint(self._forward_chunk, *args, use_reentrant=False))
             else:
@@ -446,7 +583,7 @@ class BackgroundContextEnhancement(nn.Module):
         correction = enhanced - queries
         ratio = correction.float().norm(dim=-1, keepdim=True) / queries.float().norm(dim=-1, keepdim=True).clamp(min=1e-6)
         selected = weights > 0
-        return enhanced, {
+        diagnostics = {
             "bcem_context": context.detach(),
             "bcem_direction_weights": weights.detach(),
             "bcem_direction_weights_dense": dense.detach(),
@@ -464,3 +601,8 @@ class BackgroundContextEnhancement(nn.Module):
             "bcem_sector_coverage": coverage.mean(-1).detach(),
             "bcem_residual_ratio": ratio.detach(),
         }
+        if self.avoid_foreground:
+            diagnostics.update(bcem_foreground_indices=bank_indices.detach(),
+                               bcem_foreground_valid=bank_valid.detach(),
+                               bcem_foreground_bounds=bank.detach())
+        return enhanced, diagnostics

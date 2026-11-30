@@ -49,6 +49,8 @@ def parse_args():
     parser.add_argument("--debug", default=False, help="training configuration file path.")
     parser.add_argument("--work-dir", help="directory of config file, training logs, and checkpoints.")
     parser.add_argument("--resume-from", help="resume training from the saved .pth checkpoint, only used in training.")
+    parser.add_argument("--base-birs-resume-from", help="resume BASE epoch/optimizer/scheduler while initializing only new BIRS")
+    parser.add_argument("--birs-restart-resume-from", help="resume upstream training state from a checkpoint with unused BIRS (trained_steps=0); initialize current BIRS")
     parser.add_argument("--load-from", help="resume training from the saved .pth checkpoint, only used in training.")
     parser.add_argument(
         "--finetune-from",
@@ -233,7 +235,27 @@ def main_worker(cfg):
         best_d_acc,
     ) = (-1, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0)
     resume_metadata = {}
-    if cfg.resume_from:
+    if cfg.get('base_birs_resume_from'):
+        start_epoch, best_d_acc, best_mIoU, flag, resume_metadata = load_checkpoint(
+            model, resume_from=cfg.base_birs_resume_from, amp=cfg.use_fp16,
+            optimizer=optimizer, scheduler=scheduler, dataset=cfg.dataset,
+            return_metadata=True, base_to_birs=True,
+        )
+        if not resume_metadata.get("scheduler_state_is_next_epoch", False):
+            scheduler.step()
+        if start_epoch + 1 >= cfg.scheduler_config.max_epoch:
+            raise ValueError("BASE checkpoint has already reached max_epoch; increase total max_epoch")
+    elif cfg.get('birs_restart_resume_from'):
+        start_epoch, best_d_acc, best_mIoU, flag, resume_metadata = load_checkpoint(
+            model, resume_from=cfg.birs_restart_resume_from, amp=cfg.use_fp16,
+            optimizer=optimizer, scheduler=scheduler, dataset=cfg.dataset,
+            return_metadata=True, restart_birs=True,
+        )
+        if not resume_metadata.get('scheduler_state_is_next_epoch',False):
+            scheduler.step()
+        if start_epoch+1 >= cfg.scheduler_config.max_epoch:
+            raise ValueError('Source checkpoint has reached max_epoch; increase total max_epoch')
+    elif cfg.resume_from:
         start_epoch, best_d_acc, best_mIoU, flag, resume_metadata = load_checkpoint(
             model, cfg.resume_from, amp=cfg.use_fp16, optimizer=optimizer, scheduler=scheduler,
             dataset=cfg.dataset, return_metadata=True
@@ -256,7 +278,7 @@ def main_worker(cfg):
     # Top-5 and mIoU in the final directory name must come from the epoch with
     # the best Top-1 accuracy, rather than independently chosen/final values.
     best_aerialvg_metrics = None
-    if cfg.dataset == "AerialVG" and resume_metadata:
+    if cfg.dataset == "AerialVG" and resume_metadata and not resume_metadata.get('base_to_birs', False):
         running_top1 = resume_metadata.get(
             "running_best_top1_acc",
             max(resume_metadata.get("best_top1_acc", 0.0), resume_metadata.get("top1_acc", 0.0)),
@@ -586,6 +608,15 @@ def main():
         cfg.finetune_from = args.finetune_from
     if args.load_from is not None:
         cfg.load_from = args.load_from
+    if args.base_birs_resume_from is not None:
+        cfg.base_birs_resume_from = args.base_birs_resume_from
+    if args.birs_restart_resume_from is not None:
+        cfg.birs_restart_resume_from = args.birs_restart_resume_from
+    if cfg.get('base_birs_resume_from') and any(cfg.get(key) for key in ('resume_from', 'finetune_from', 'load_from')):
+        raise ValueError("base_birs_resume_from is exclusive with resume_from/finetune_from/load_from")
+    if cfg.get('birs_restart_resume_from') and any(cfg.get(key) for key in (
+            'base_birs_resume_from','resume_from','finetune_from','load_from')):
+        raise ValueError('birs_restart_resume_from is exclusive with all other checkpoint initialization options')
     cfg.launcher = args.launcher
     cfg.config = args.config
     cfg.debug = args.debug

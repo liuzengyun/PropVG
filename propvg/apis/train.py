@@ -34,7 +34,7 @@ BIRS_ITERATION_COUNT_FIELDS = frozenset({
 
 
 def format_birs_log_fields(history):
-    """v6: print current global-batch counts, never an averaged sample count."""
+    """Print current global-batch counts, never an averaged sample count."""
     is_v6 = "birs_corrected_count" in history
     fields = []
     for key, values in history.items():
@@ -71,12 +71,12 @@ def set_random_seed(seed, deterministic=False, strict=False):
 
 
 def clip_training_gradients(model, max_norm):
-    """Detached BIRS must not change the base model's clipping norm."""
+    """Isolate detached/corrected-v6 auxiliary gradients from base clipping."""
     base_model = model.module if hasattr(model, "module") else model
     head = getattr(base_model, "head", base_model)
     independent = []
     birs = getattr(head, "birs", None)
-    if birs is not None and birs.detach_inputs:
+    if birs is not None and (birs.detach_inputs or getattr(birs, "separate_gradient_clip", False)):
         independent.append(birs)
     if not independent:
         return torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm)
@@ -91,6 +91,15 @@ def clip_training_gradients(model, max_norm):
 
 def train_model(epoch, cfg, model, optimizer, loader):
     model.train()
+    base_model = model.module if hasattr(model, "module") else model
+    branch = getattr(getattr(base_model, "head", None), "birs", None)
+    if branch is not None and getattr(branch, "start_after_epoch", 0) and is_main():
+        first = branch.start_after_epoch+1
+        get_root_logger().info(
+            f"BIRS v6 schedule: epoch {epoch+1}, "
+            + (f"active (first active epoch: {first})" if epoch >= branch.start_after_epoch
+               else f"inactive; original CRS only through epoch {first-1}")
+        )
 
     if cfg.distributed:
         loader.sampler.set_epoch(epoch)
@@ -117,7 +126,7 @@ def train_model(epoch, cfg, model, optimizer, loader):
         loss_filter = losses.pop("loss_filter", torch.tensor([0.0], device=device))
         loss = loss_det + loss_mask + loss_label_nt + loss_refer + loss_filter
         birs_values = {}
-        if "loss_birs_final" in losses:
+        if any(key.startswith("loss_birs_") for key in losses):
             for key in tuple(losses):
                 if key.startswith("loss_birs_"):
                     value = losses.pop(key)
@@ -135,9 +144,21 @@ def train_model(epoch, cfg, model, optimizer, loader):
         if cfg.grad_norm_clip:
             clip_training_gradients(model, cfg.grad_norm_clip)
         optimizer.step()
-        if birs_values and birs_values["birs_supervised_samples"].item() > 0:
-            base_model = model.module if hasattr(model, "module") else model
-            base_model.head.birs.mark_optimizer_step()
+        if birs_values:
+            supervised = birs_values["birs_supervised_samples"].item() > 0
+            if getattr(branch, "version", None) == "v6":
+                if getattr(branch, "scoring_objective", None) == 'factual':
+                    supervised = any(weight > 0 and birs_values.get(key, loss.new_zeros(())).item() > 0
+                                     for key,weight in (('birs_factual_samples',branch.factual_loss_weight),
+                                                        ('birs_cf_samples',branch.cf_aux_loss_weight),
+                                                        ('birs_factual_samples',getattr(branch,'fusion_loss_weight',0.)
+                                                         if getattr(branch,'enable_factual_fusion',False) else 0.),
+                                                        ('birs_gate_weight_sum',getattr(branch,'gate_loss_weight',0.))))
+                else:
+                    supervised |= any(birs_values.get(key, loss.new_zeros(())).item() > 0
+                                      for key in ("birs_independent_samples", "birs_ranking_samples"))
+            if supervised:
+                base_model.head.birs.mark_optimizer_step()
 
         if cfg.distributed:
             loss_det = reduce_mean(loss_det)

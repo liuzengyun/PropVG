@@ -249,6 +249,28 @@ class EpochTestMonitorTests(unittest.TestCase):
         def worker(source):
             return next(n for n in ast.parse(source).body if isinstance(n, ast.FunctionDef) and n.name == "main_worker")
         class RemoveOptionalMonitor(ast.NodeTransformer):
+            def visit_If(self, node):
+                # New BASE->BIRS entry is optional. Its absent path must still
+                # have the exact historical training/validation AST below.
+                test = node.test
+                if (isinstance(test, ast.Call) and isinstance(test.func, ast.Attribute)
+                        and isinstance(test.func.value, ast.Name) and test.func.value.id == 'cfg'
+                        and test.func.attr == 'get' and test.args
+                        and isinstance(test.args[0], ast.Constant)
+                        and test.args[0].value in ('base_birs_resume_from','birs_restart_resume_from')):
+                    return self.generic_visit(node).orelse
+                if isinstance(test, ast.BoolOp) and isinstance(test.op, ast.And):
+                    last = test.values[-1]
+                    if (isinstance(last, ast.UnaryOp) and isinstance(last.op, ast.Not)
+                            and isinstance(last.operand, ast.Call)
+                            and isinstance(last.operand.func, ast.Attribute)
+                            and isinstance(last.operand.func.value, ast.Name)
+                            and last.operand.func.value.id == 'resume_metadata'
+                            and last.operand.func.attr == 'get' and last.operand.args
+                            and isinstance(last.operand.args[0], ast.Constant)
+                            and last.operand.args[0].value == 'base_to_birs'):
+                        test.values.pop()
+                return self.generic_visit(node)
             def visit_Assign(self, node):
                 if any(isinstance(t, ast.Name) and t.id == "epoch_test_monitor" for t in node.targets):
                     return None

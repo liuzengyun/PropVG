@@ -198,13 +198,132 @@ def load_pretrained_checkpoint(model, finetune_from=None, amp=False, dataset=Non
     return start_epoch, best_d_acc, best_miou
 
 
+def _prepare_base_birs_resume(model, optimizer, checkpoint):
+    """Strictly extend a BASE checkpoint, preserving named Adam states only."""
+    base = model.module if hasattr(model, "module") else model
+    branch = getattr(getattr(base, "head", None), "birs", None)
+    if branch is None:
+        raise ValueError("base_birs_resume_from requires enable_birs=True")
+    required = ("epoch", "optimizer", "optimizer_param_names", "scheduler")
+    if any(key not in checkpoint for key in required):
+        raise ValueError("BASE-to-BIRS resume requires epoch, scheduler and optimizer with parameter names; "
+                         "weights-only/unnamed legacy checkpoints require --finetune-from instead")
+    if isinstance(checkpoint['epoch'], bool) or not isinstance(checkpoint['epoch'], int) or checkpoint['epoch'] < 0:
+        raise ValueError("BASE checkpoint epoch must be a nonnegative zero-based integer")
+    normalize = lambda name: name[7:] if name.startswith("module.") else name
+    state = {normalize(name): value for name, value in checkpoint['state_dict'].items()}
+    expected = base.state_dict()
+    if any(name.startswith('head.birs.') for name in state):
+        raise ValueError("Source already contains BIRS; use resume_from with its matching config")
+    base_expected = {name: value for name, value in expected.items() if not name.startswith('head.birs.')}
+    if state.keys() != base_expected.keys() or any(state[name].shape != value.shape
+                                                  for name, value in base_expected.items()):
+        raise ValueError("BASE model architecture differs: only adding head.birs is allowed; "
+                         "match BCEM/Grab/detector and all other model settings")
+    if optimizer is None:
+        raise ValueError("BASE-to-BIRS resume requires an optimizer")
+    current_names = _optimizer_parameter_names(model, optimizer)
+    current = optimizer.state_dict()
+    saved = checkpoint['optimizer']
+    saved_names = [[normalize(name) for name in group] for group in checkpoint['optimizer_param_names']]
+    if not (len(current_names) == len(saved_names) == len(saved['param_groups'])):
+        raise ValueError("BASE optimizer parameter group layout differs")
+    groups, states = [], {}
+    for names, fresh_group, old_names, old_group in zip(
+            current_names, current['param_groups'], saved_names, saved['param_groups']):
+        if (len(old_names) != len(old_group['params']) or len(set(old_names)) != len(old_names)
+                or [name for name in names if not name.startswith('head.birs.')] != old_names):
+            raise ValueError("BASE optimizer parameters differ beyond newly added BIRS; cannot safely resume")
+        ids = dict(zip(names, fresh_group['params']))
+        groups.append(dict(old_group, params=fresh_group['params']))
+        for name, old_id in zip(old_names, old_group['params']):
+            if old_id in saved['state']:
+                states[ids[name]] = saved['state'][old_id]
+    # Add only freshly initialized branch state; no random fallback for BASE weights.
+    state.update({name: value for name, value in expected.items() if name.startswith('head.birs.')})
+    if hasattr(branch, 'set_training_epoch'):
+        key = 'head.birs.training_epoch'
+        if key in state:
+            state[key] = torch.full_like(state[key], checkpoint['epoch'])
+    parallel = any(name.startswith('module.') for name in model.state_dict())
+    if parallel:
+        state = {'module.' + name: value for name, value in state.items()}
+    converted = dict(checkpoint, state_dict=state,
+                     optimizer={'state': states, 'param_groups': groups},
+                     optimizer_param_names=current_names)
+    return converted
+
+
+def _prepare_birs_restart_resume(model, optimizer, checkpoint):
+    """Discard an UNUSED archived BIRS; strictly restore all upstream state.
+
+    Conversion is in memory only. Parameter names, not optimizer slot positions,
+    distinguish the old branch from upstream parameters and from the new branch.
+    """
+    base = model.module if hasattr(model,'module') else model
+    branch = getattr(getattr(base,'head',None),'birs',None)
+    if getattr(branch,'version',None) != 'v6':
+        raise ValueError('birs_restart_resume_from requires the current BIRS v6 enabled')
+    required=('state_dict','epoch','optimizer','optimizer_param_names','scheduler')
+    if any(key not in checkpoint for key in required):
+        raise ValueError('BIRS restart requires a full checkpoint: epoch, optimizer, parameter names and scheduler')
+    normalize=lambda name:name[7:] if name.startswith('module.') else name
+    state={normalize(name):value for name,value in checkpoint['state_dict'].items()}
+    if len(state)!=len(checkpoint['state_dict']):
+        raise ValueError('Duplicate normalized checkpoint parameter names')
+    steps=state.get('head.birs.trained_steps')
+    if (not torch.is_tensor(steps) or steps.numel()!=1
+            or not torch.isfinite(steps).all() or steps.item()!=0):
+        raise ValueError('BIRS restart requires saved head.birs.trained_steps == 0; trained/unknown branches are rejected')
+    saved=checkpoint['optimizer']
+    names=checkpoint['optimizer_param_names']
+    if len(names)!=len(saved['param_groups']):
+        raise ValueError('BIRS restart optimizer parameter groups/names differ')
+    groups,filtered_names,retained_ids=[],[],set()
+    seen_names,seen_ids=set(),set()
+    for group,group_names in zip(saved['param_groups'],names):
+        normalized=[normalize(name) for name in group_names]
+        ids=group['params']
+        if len(normalized)!=len(ids):
+            raise ValueError('BIRS restart optimizer parameter names/IDs differ')
+        kept_names,kept_ids=[],[]
+        for name,identifier in zip(normalized,ids):
+            if name in seen_names or identifier in seen_ids:
+                raise ValueError('Duplicate optimizer parameter name/ID')
+            seen_names.add(name);seen_ids.add(identifier)
+            if name not in state:
+                raise ValueError('Optimizer parameter absent from checkpoint model: '+name)
+            if not name.startswith('head.birs.'):
+                kept_names.append(name);kept_ids.append(identifier);retained_ids.add(identifier)
+        filtered_names.append(kept_names)
+        groups.append(dict(group,params=kept_ids))
+    stripped=dict(checkpoint,
+                  state_dict={name:value for name,value in state.items() if not name.startswith('head.birs.')},
+                  optimizer={'param_groups':groups,'state':{key:value for key,value in saved['state'].items() if key in retained_ids}},
+                  optimizer_param_names=filtered_names)
+    # Also checks exact upstream model layout and optimizer group/name ordering;
+    # inserts only the freshly initialized current branch and its epoch buffer.
+    return _prepare_base_birs_resume(model,optimizer,stripped)
+
+
 def load_checkpoint(model, resume_from=None, load_from=None, amp=False, optimizer=None, scheduler=None,
-                    dataset=None, return_metadata=False):
+                    dataset=None, return_metadata=False, base_to_birs=False, restart_birs=False):
     start_epoch, best_d_acc, best_giou, best_oiou = -1, 0.0, 0.0, 0.0
     flag = True
     assert not (resume_from is not None and load_from is not None)
     load_file = resume_from or load_from
-    ckpt = torch.load(load_file, map_location=lambda storage, loc: storage.cuda())
+    if base_to_birs and restart_birs:
+        raise ValueError('base_to_birs and restart_birs are mutually exclusive')
+    initialize_birs = base_to_birs or restart_birs
+    if initialize_birs:
+        if not resume_from or load_from or scheduler is None:
+            raise ValueError("BASE-to-BIRS requires resume path and scheduler")
+        if amp:
+            raise ValueError("BASE-to-BIRS currently requires use_fp16=False (Apex master parameters cannot be extended safely)")
+        prepare = _prepare_birs_restart_resume if restart_birs else _prepare_base_birs_resume
+        ckpt = prepare(model, optimizer, torch.load(load_file, map_location='cpu'))
+    else:
+        ckpt = torch.load(load_file, map_location=lambda storage, loc: storage.cuda())
     state = ckpt["state_dict"]
     if "ema_state_dict" in ckpt:
         ema_state = ckpt["ema_state_dict"]
@@ -215,11 +334,14 @@ def load_checkpoint(model, resume_from=None, load_from=None, amp=False, optimize
     _validate_crs_checkpoint(model, state)
     _validate_bcem_geometry(model, state)
     _validate_birs_checkpoint(model, state)
-    try:
+    if initialize_birs:
         model.load_state_dict(state, strict=True)
-    except:
-        model.load_state_dict(state, strict=False)
-        flag = False
+    else:
+        try:
+            model.load_state_dict(state, strict=True)
+        except:
+            model.load_state_dict(state, strict=False)
+            flag = False
     if optimizer is not None and "optimizer" in ckpt:
         _load_optimizer_state(model, optimizer, ckpt, state)
     if scheduler is not None and "scheduler" in ckpt:
@@ -232,6 +354,12 @@ def load_checkpoint(model, resume_from=None, load_from=None, amp=False, optimize
             start_epoch = ckpt["epoch"]
     if is_main():
         best_d_acc, best_giou = log_loaded_info(ckpt, load_file, dataset)
+        if initialize_birs:
+            label = 'Unused old BIRS -> fresh BIRS' if restart_birs else 'BASE -> BIRS'
+            get_root_logger().info(label+": restored epoch/optimizer/scheduler; initialized only BIRS. "
+                                   "Best metrics reset for the new experiment.")
+    if initialize_birs:
+        best_d_acc, best_giou = 0.0, 0.0
     result = (start_epoch, best_d_acc, best_giou, flag)
     if return_metadata:
         metadata_keys = (
@@ -241,6 +369,12 @@ def load_checkpoint(model, resume_from=None, load_from=None, amp=False, optimize
             "scheduler_state_is_next_epoch",
         )
         metadata = {key: ckpt[key] for key in metadata_keys if key in ckpt}
+        if initialize_birs:
+            metadata = {key: value for key, value in metadata.items()
+                        if key in ('epoch', 'scheduler_state_is_next_epoch')}
+            metadata['base_to_birs'] = True
+            if restart_birs:
+                metadata['birs_restart'] = True
         return result + (metadata,)
     return result
 

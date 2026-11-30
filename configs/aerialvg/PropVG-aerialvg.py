@@ -5,7 +5,7 @@ from propvg.datasets.aerialvg import AerialVG  # noqa: F401
 from propvg.datasets.aerialvg_pipeline import LoadAerialVGAnnotations  # noqa: F401
 del AerialVG, LoadAerialVGAnnotations
 
-work_dir = "/media/vision/lzy/PropVG/work_dir/aerialvg/PropVG-BASE"
+work_dir = "/media/vision/lzy/PropVG/work_dir/aerialvg/PropVG-bcem8"
 
 # AerialVG provides one referred target (regions[0]); optional additional
 # region boxes serve only as proposal/teacher-style supervision.
@@ -62,16 +62,16 @@ detector_topk = 64
 # v2：第二版，CRS Top-N共用原型，只在Top-N内部重排（保留全候选BCE修复）。
 # v3：聚类自适应Top-N + 稀疏关系读取 + 显式重绑定对照，仅输出Top-N。
 # v4：竞争式CF监督 + 参考软读取 + 防泄漏过滤 + 聚焦位置干预。
-# v5：每候选最近8个零重叠参考 + 文本稀疏筛选，禁止主动选null；保留v3两项BCE。
-# v6：复用v5参考/干预；独立分差BCE + 等权概率融合 + 最终排序，无可学习β。
+# v5：置信度>0.2后取最近最多4个零重叠参考、三项关系编码、文本稀疏筛选；保留v3两项BCE。
+# v6：事实定位BCE + 反事实辅助 + 可学习概率融合；全部新增损失与CRS/前序隔离。
+# v7：v5评分器移除候选外观直接输入；新增同簇正负绑定排序，联合训练。
 enable_birs = False
 # 两模块均仅编码单位方向(x,y)和log(1+短边归一化中心距离)。
 # 旧配置缺省为legacy；复测旧9维模型时将此项设为"legacy"。
 geometry_mode = "direction_distance"
-birs_version = "v5"  # "v1" / "v2" / "v3" / "v4" / "v5" / "v6"；旧版本默认不变。
-birs_target_topn = 5
-birs_num_groups = 8  # v1/v3/v4/v5使用；不是只保留得分最高的一簇。
-birs = dict(version=birs_version, target_topn=birs_target_topn,
+birs_version = "v5"  # "v1" / "v2" / "v3" / "v4" / "v5" / "v6" / "v7"；旧版本默认不变。
+birs_num_groups = 8  # v1/v3/v4/v5/v7使用；不是只保留得分最高的一簇。
+birs = dict(version=birs_version, geometry_mode=geometry_mode, target_topn=5,
             num_groups=birs_num_groups, kmeans_iters=6,  # 仅v1使用。
             reference_topk=64, duplicate_iou=0.8,
             model_dim=128, num_heads=4, chunk_size=32,
@@ -80,7 +80,7 @@ birs = dict(version=birs_version, target_topn=birs_target_topn,
             negative_topk=8, detach_inputs=False)
 if birs_version == "v3":
     # 对齐20261118_084936归档v3：CRS BCE=1、融合BCE=0.5，无CF损失/软混合。
-    birs = dict(version="v3", num_groups=birs_num_groups, kmeans_iters=6,
+    birs = dict(version="v3", geometry_mode=geometry_mode, num_groups=birs_num_groups, kmeans_iters=6,
                 seed_topk=3, min_targets=5, max_targets=32,
                 reference_topk=64, duplicate_iou=0.8,
                 model_dim=128, num_heads=4, chunk_size=8,
@@ -89,7 +89,7 @@ if birs_version == "v3":
                 cf_loss_weight=0.0, attention_soft_mix=0.0)
 if birs_version == "v4":
     # v4独立策略：原CRS BCE=1，融合BCE=0.5，竞争式CF=0.1。
-    birs = dict(version="v4", num_groups=birs_num_groups, kmeans_iters=6,
+    birs = dict(version="v4", geometry_mode=geometry_mode, num_groups=birs_num_groups, kmeans_iters=6,
                 seed_topk=3, min_targets=5, max_targets=32,
                 reference_topk=64, duplicate_iou=0.8,
                 model_dim=128, num_heads=4, chunk_size=8,
@@ -101,33 +101,59 @@ if birs_version == "v4":
                 control_reference_topk=4)
 
 if birs_version == "v5":
-    birs = dict(version="v5", num_groups=birs_num_groups, kmeans_iters=6,
+    birs = dict(version="v5", geometry_mode=geometry_mode, num_groups=birs_num_groups, kmeans_iters=6,
+                beta_multiplier=1.0,
                 seed_topk=3, min_targets=5, max_targets=32,
-                reference_topk=64, duplicate_iou=0.8, neighbour_topk=8,
+                reference_topk=64, duplicate_iou=0.8, neighbour_topk=4,
+                reference_confidence_threshold=0.2,  # Strict confidence filtering BEFORE nearest-neighbour selection.
+                use_pair_product=False,  # [target, reference, geometry]: 384->128; keep sparse weighted pooling.
                 allow_null=False,  # 有合法邻居必须读取；True仅用于复测旧v5模型。
                 model_dim=128, num_heads=4, chunk_size=8,
-                permutations=2, initial_strength=0.5, max_strength=2.0,
+                permutations=2, initial_strength=0.5, max_strength=200,
                 final_mix=0.5, detach_inputs=False, checkpoint_chunks=True)
 
+if birs_version == "v7":
+    # 与当前v5保持同样检索/干预/融合；只移除直接候选外观并加绑定损失。
+    birs = dict(version="v7", geometry_mode=geometry_mode, num_groups=birs_num_groups, kmeans_iters=6,
+                beta_multiplier=1.0, seed_topk=3, min_targets=5, max_targets=32,
+                reference_topk=64, duplicate_iou=0.8, neighbour_topk=4,
+                reference_confidence_threshold=0.2, use_pair_product=False, allow_null=False,
+                model_dim=128, num_heads=4, chunk_size=8,
+                permutations=2, initial_strength=0.5, max_strength=200,
+                final_mix=0.5, detach_inputs=False, checkpoint_chunks=True,
+                binding_loss_weight=0.5,  # 0关闭新增损失；0.1/0.5/1可做消融。
+                negative_topk=8)
+
 if birs_version == "v6":
-    birs = dict(version="v6", num_groups=birs_num_groups, kmeans_iters=6,
+    birs = dict(version="v6", geometry_mode=geometry_mode, num_groups=birs_num_groups, kmeans_iters=6,
                 seed_topk=3, min_targets=5, max_targets=32,
-                reference_topk=64, duplicate_iou=0.8, neighbour_topk=8,
+                reference_topk=64, duplicate_iou=0.8, neighbour_topk=4,
+                reference_confidence_threshold=0.2,  # Strict >0.2 FIRST, then nearest max 4; never refill.
+                use_pair_product=False,  # [target, reference, geometry]: 384->128; keep sparse weighted pooling.
                 allow_null=False, model_dim=128, num_heads=4, chunk_size=8,
-                permutations=2, final_mix=0.5, detach_inputs=False, checkpoint_chunks=True,
-                independent_loss_weight=0.1, ranking_loss_weight=0.1,
-                ranking_negative_topk=8)
-    # 原CRS BCE=1、最终BCE=0.5，均保留旧联合梯度。
-    # 新增独立BCE/排序仅更新BIRS；无β、无标准化、无额外融合超参数。
+                permutations=2, detach_inputs=True, checkpoint_chunks=True,
+                scoring_objective="factual", ranking_mode="fusion",  # crs / factual / fusion；同一份新权重可对照。
+                factual_loss_weight=1.0, cf_aux_loss_weight=0.1,
+                enable_factual_fusion=True, fusion_loss_weight=1.0, fusion_initial_probability=0.05,
+                # Candidate gate reads detached [factual support, CF drop, CRS logit].
+                # GT error advantage trains the gate; fusion BCE trains only the relation scorer.
+                fusion_gate_mode="candidate", gate_loss_weight=0.1,
+                ranking_negative_topk=8, supervision_mode="iou",
+                start_after_epoch=20, separate_gradient_clip=True,
+                isolate_upstream=True)
+    # 原CRS BCE=1不变；事实BCE=1、反事实辅助=0.1、融合BCE=1只训练关系评分器。
+    # 门控监督=0.1只训练候选级门控；融合BCE不训练门控。
+    # isolate_upstream强制全部输入截断、分组裁剪，禁止CRS后损失影响前序网络。
 
 
-birs["geometry_mode"] = geometry_mode
-
-# 背景信息嵌入的候选增强模块
+# 背景信息嵌入的候选增强模
 # Candidate background enhancement before CRS; disable for the PropVG baseline.
-enable_bcem = False
+enable_bcem = True
 bcem_sampling_mode = "ray"
 bcem_num_rays = 8
+# True: 避让原检测器置信度Top64预测框；同方向同距离段就近重采样，无位置则丢弃。
+# False: 完全保留原采样，不读取额外检测框；此开关与定位分支detector_topk无关。
+bcem_avoid_foreground = True
 # Used only by sector mode; 8 reproduces the original direction order.
 bcem_num_sectors = 4
 
@@ -193,6 +219,7 @@ model = dict(
               enable_birs=enable_birs, birs=birs,
               enable_bcem=enable_bcem,
               bcem=dict(context_dim=128, num_heads=4, num_sectors=bcem_num_sectors,
+                        avoid_foreground=bcem_avoid_foreground,
                         geometry_mode=geometry_mode,
                         sampling_mode=bcem_sampling_mode, num_rays=bcem_num_rays,
                         radial_edges=(0.0, 0.10, 0.25, 0.50, 1.0),
@@ -219,7 +246,9 @@ swanlab = dict(mode="online", project="propvg", init_timeout=30, finish_wait=1, 
 start_save_checkpoint = 0
 # Keep the last 10 epoch snapshots, plus top1_best.pth and latest.pth.
 save_interval = 1
-max_keep_ckpts = 10
+max_keep_ckpts = 18
 # finetune_from = "PropVG-grefcoco.pth"
+base_birs_resume_from = None  # BASE完整epoch_20.pth：恢复优化器/LR，从第21轮继续；只新增BIRS。
+# birs_restart_resume_from = "/media/vision/lzy/PropVG/work_dir/aerialvg/PropVG-birs6/20261127_152555+val_top1=61.54+val_top5=80.11+val_miou=53.85+test_top1=61.74+test_top5=80.22+test_miou=53.93/epoch_20.pth"  # 旧BIRS trained_steps=0时：恢复前序训练状态、重建当前v6；BCEM等配置须与源实验一致。
 # resume_from = '/media/vision/lzy/PropVG/work_dir/aerialvg/PropVG-bcem-rays-8/20261019_112949/epoch_18.pth'
 start_test = 27  # 1-based: test each epoch from 27, using the same GPUs as val; None/<=0 disables.

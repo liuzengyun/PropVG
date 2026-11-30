@@ -32,6 +32,7 @@ from .binding_residual_v3 import AdaptiveBindingResidualScoring
 from .binding_residual_v4 import CompetitiveBindingResidualScoring
 from .binding_residual_v5 import LocalBindingResidualScoring
 from .binding_residual_v6 import ProbabilityBindingResidualScoring
+from .binding_residual_v7 import ReferenceOnlyBindingResidualScoring
 
 
 class GlobalCrossAttention(nn.Module):
@@ -610,12 +611,16 @@ class REFHead(nn.Module):
                 branch = {"v3": AdaptiveBindingResidualScoring,
                           "v4": CompetitiveBindingResidualScoring,
                           "v5": LocalBindingResidualScoring,
-                          "v6": ProbabilityBindingResidualScoring}.get(
+                          "v6": ProbabilityBindingResidualScoring,
+                          "v7": ReferenceOnlyBindingResidualScoring}.get(
                               options.get("version"), BindingInteractionResidualScoring)
                 self.birs = branch(hidden_channels=hidden_channels, **options)
 
+    def _birs_active(self):
+        return self.birs is not None and getattr(self.birs, "active", True)
+
     def _score_referring(self, query, text, text_mask):
-        if self.birs is not None:
+        if self._birs_active():
             return self.mrsm(query, text, text_mask, return_logits=True)
         score, attention = self.mrsm(query, text, text_mask)
         return score, attention, None
@@ -640,7 +645,7 @@ class REFHead(nn.Module):
     def _binding_residual(self, queries, boxes, classes, text, text_mask, scores, logits,
                           img_metas, decoder_queries, decoder_boxes, decoder_classes, source_indices):
         # Grab may prune targets, but must not remove the original reference pool.
-        original_references = self.enable_grab or self.enable_detector_topk or self.birs.version in ("v3", "v4", "v5", "v6")
+        original_references = self.enable_grab or self.enable_detector_topk or self.birs.version in ("v3", "v4", "v5", "v6", "v7")
         return self.birs(
             queries, boxes, classes, text, text_mask, scores, logits, img_metas,
             reference_queries=self.refer_adapter(decoder_queries) if original_references else queries,
@@ -649,9 +654,13 @@ class REFHead(nn.Module):
             source_indices=source_indices,
         )
 
-    def _enhance_background(self, queries, boxes, visuals, visual_masks, text, text_mask, img_metas):
+    def _enhance_background(self, queries, boxes, visuals, visual_masks, text, text_mask, img_metas,
+                            decoder_boxes=None, decoder_classes=None):
         if not self.enable_bcem:
             return queries, {}
+        if self.bcem.avoid_foreground:
+            return self.bcem(visuals[0], boxes, queries, text, text_mask, img_metas, visual_masks[0],
+                             foreground_boxes=decoder_boxes, foreground_classes=decoder_classes)
         return self.bcem(visuals[0], boxes, queries, text, text_mask, img_metas, visual_masks[0])
 
     def prepare_targets(self, targets, img_metas):
@@ -704,6 +713,8 @@ class REFHead(nn.Module):
         return x_mask, x_pos_embeds
 
     def forward_train(self, x, targets, cls_feat=None, lan_feat=None, lan_mask=None, img=None):
+        if self.birs is not None and hasattr(self.birs, "set_training_epoch"):
+            self.birs.set_training_epoch(targets.get("epoch"))
         device = x.device
         extra_dict = {}
         target_mask = None
@@ -807,6 +818,7 @@ class REFHead(nn.Module):
         refer_query_embed, background_info = self._enhance_background(
             refer_query_embed, bound_boxes, multi_level_feats, multi_level_masks,
             lan_feat, lan_mask, img_metas,
+            decoder_boxes=outputs_coord[-1], decoder_classes=outputs_class[-1],
         )
         extra_dict.update(background_info)
         refer_label, proposal_word_attnmap, refer_logits = self._score_referring(
@@ -874,18 +886,26 @@ class REFHead(nn.Module):
             "loss_filter": loss_filter,
         }
         ranking_priority = None
-        if self.birs is not None:
+        if self._birs_active():
             binding = self._binding_residual(
                 refer_query_embed, bound_boxes, selected_classes, lan_feat, lan_mask,
                 refer_label, refer_logits, img_metas, inter_states[-1], outputs_coord[-1],
                 outputs_class[-1], selected_indices,
             )
             refer_score, ranking_priority = binding["scores"], binding["ranking_priority"]
+            if (getattr(self.birs, 'scoring_objective', None) == 'factual'
+                    and self.birs.ranking_mode == 'crs'):
+                refer_score, ranking_priority = refer_label, None
             birs_losses, birs_metrics = self.birs.loss(binding, targets["bbox"], img_metas, target_gt_refer)
-            if self.birs.version in ("v3", "v4", "v5", "v6"):
+            if self.birs.version in ("v3", "v4", "v5", "v6", "v7"):
                 # Replace, not add another complete localization objective.
-                loss_dict["loss_refer"] = birs_losses.pop("loss_birs_crs") * self.loss_weight["refer"]
-                birs_losses["loss_birs_final"] = birs_losses["loss_birs_final"] * self.loss_weight["refer"]
+                crs_loss = birs_losses.pop("loss_birs_crs", None)
+                if not getattr(self.birs, "isolate_upstream", False):
+                    loss_dict["loss_refer"] = crs_loss * self.loss_weight["refer"]
+                # Isolated v6 keeps the literal BASE BCE above, including its
+                # reduction/masking. Added objectives only train detached BIRS.
+                if "loss_birs_final" in birs_losses:
+                    birs_losses["loss_birs_final"] *= self.loss_weight["refer"]
             loss_dict.update(birs_losses)
             loss_dict.update({"metric_birs_" + key: value for key, value in birs_metrics.items()})
             refer_logits = binding["final_logits"]
@@ -901,7 +921,7 @@ class REFHead(nn.Module):
         }
         if ranking_priority is not None:
             pred_dict["ranking_priority"] = ranking_priority.detach()
-        if self.birs is not None and self.birs.version in ("v3", "v4", "v5", "v6"):
+        if ranking_priority is not None and self.birs.version in ("v3", "v4", "v5", "v6", "v7"):
             pred_dict["candidate_output_mask"] = binding["output_mask"].detach()
         return loss_dict, pred_dict, extra_dict
 
@@ -1001,6 +1021,7 @@ class REFHead(nn.Module):
         refer_query_embed, background_info = self._enhance_background(
             refer_query_embed, bound_boxes, multi_level_feats, multi_level_masks,
             lan_feat, lan_mask, img_metas,
+            decoder_boxes=outputs_coord[-1], decoder_classes=outputs_class[-1],
         )
         extra_dict.update(background_info)
         refer_label, proposal_word_attnmap, refer_logits = self._score_referring(
@@ -1010,13 +1031,16 @@ class REFHead(nn.Module):
         refer_score = refer_label
 
         ranking_priority = None
-        if self.birs is not None:
+        if self._birs_active():
             binding = self._binding_residual(
                 refer_query_embed, bound_boxes, selected_classes, lan_feat, lan_mask,
                 refer_label, refer_logits, img_metas, inter_states[-1], outputs_coord[-1],
                 outputs_class[-1], selected_indices,
             )
             refer_score, ranking_priority = binding["scores"], binding["ranking_priority"]
+            if (getattr(self.birs, 'scoring_objective', None) == 'factual'
+                    and self.birs.ranking_mode == 'crs'):
+                refer_score, ranking_priority = refer_label, None
             refer_logits = binding["final_logits"]
             if "diagnostics" in binding:
                 extra_dict["birs_samples"] = binding["diagnostics"]
@@ -1030,6 +1054,6 @@ class REFHead(nn.Module):
         }
         if ranking_priority is not None:
             pred_dict["ranking_priority"] = ranking_priority.detach()
-        if self.birs is not None and self.birs.version in ("v3", "v4", "v5", "v6"):
+        if ranking_priority is not None and self.birs.version in ("v3", "v4", "v5", "v6", "v7"):
             pred_dict["candidate_output_mask"] = binding["output_mask"].detach()
         return pred_dict, extra_dict

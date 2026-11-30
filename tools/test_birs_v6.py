@@ -1,5 +1,6 @@
 """CPU checks for v6 probabilities, losses, gradient boundaries and old models."""
 from pathlib import Path
+import re
 from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
@@ -258,13 +259,14 @@ class BIRSV6Tests(unittest.TestCase):
         incompatible = dict(state); incompatible['head.birs.schema_version'] = torch.tensor(7)
         with self.assertRaises(ValueError): _validate_birs_checkpoint(wrapper, incompatible)
 
-    def test_v6_config_does_not_change_old_defaults(self):
+    def test_v6_config_preserves_other_user_settings(self):
         path = Path(__file__).resolve().parents[1]/'configs/aerialvg/PropVG-aerialvg.py'
         source = path.read_text(); old = {}; new = {}
-        exec(compile(source,str(path),'exec'),old)
-        exec(compile(source.replace('birs_version = "v5"','birs_version = "v6"',1),str(path),'exec'),new)
+        select=lambda version: re.sub(r'(?m)^birs_version = "[^"]+"', 'birs_version = "'+version+'"', source)
+        exec(compile(select('v5'),str(path),'exec'),old)
+        exec(compile(select('v6'),str(path),'exec'),new)
         self.assertEqual(old['birs_version'], 'v5')
-        self.assertFalse(old['enable_birs'])
+        self.assertEqual(old['enable_birs'],new['enable_birs'])
         self.assertEqual(new['model']['head']['birs']['version'], 'v6')
         self.assertNotIn('initial_strength',new['birs'])
         for key in ('teacher','enable_bcem','enable_grab','work_dir'):

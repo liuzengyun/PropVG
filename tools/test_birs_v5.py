@@ -1,5 +1,6 @@
 """CPU checks for v5 local references, null, gradients and legacy isolation."""
 import copy
+import re
 from pathlib import Path
 from types import SimpleNamespace
 import unittest
@@ -226,10 +227,13 @@ class BIRSV5Tests(unittest.TestCase):
     def test_configuration_v3_kept_and_v5_selectable(self):
         path=Path(__file__).resolve().parents[1]/'configs/aerialvg/PropVG-aerialvg.py'
         source=path.read_text();old={};new={}
-        exec(compile(source,str(path),'exec'),old)
-        exec(compile(source.replace('birs_version = "v3"','birs_version = "v5"',1),str(path),'exec'),new)
+        select=lambda version: re.sub(r'(?m)^birs_version = "[^"]+"', 'birs_version = "'+version+'"', source)
+        exec(compile(select('v3'),str(path),'exec'),old)
+        exec(compile(select('v5'),str(path),'exec'),new)
         self.assertEqual(new['model']['head']['birs']['version'],'v5')
-        self.assertEqual(new['model']['head']['birs']['neighbour_topk'],8)
+        self.assertEqual(new['model']['head']['birs']['neighbour_topk'],4)
+        self.assertEqual(new['model']['head']['birs']['reference_confidence_threshold'],.2)
+        self.assertFalse(new['model']['head']['birs']['use_pair_product'])
         self.assertFalse(new['model']['head']['birs']['allow_null'])
         for key in ('enable_bcem','enable_grab','teacher','work_dir'):
             self.assertEqual(old[key],new[key])

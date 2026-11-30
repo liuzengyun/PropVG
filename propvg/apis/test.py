@@ -18,7 +18,7 @@ import numpy as np
 import copy
 from propvg.utils.dist import all_gather, synchronize
 from tqdm import tqdm
-from propvg.utils.experiment_tracking import log_evaluation
+from propvg.utils.experiment_tracking import log_evaluation, log_metrics
 
 
 def mask_overlaps(gt_mask, pred_masks, is_crowd):
@@ -159,14 +159,124 @@ def aerialvg_box_metrics(pred_bboxes, gt_bboxes):
     return tuple(torch.stack(x).mean().item() * 100.0 for x in (top1, top5, miou))
 
 
+class BIRSV6RankingAudit:
+    """Three rankings from ONE inference pass; GT is evaluator-only data."""
+    def __init__(self, branch, device):
+        self.output = None
+        self.branch = branch
+        self.factual_mode = getattr(branch, 'scoring_objective', None) == 'factual'
+        self.ranking_mode = getattr(branch, 'ranking_mode', None)
+        self.totals = torch.zeros(15 if self.factual_mode else 13, device=device, dtype=torch.float64)
+        self.gate_totals = torch.zeros(2,device=device,dtype=torch.float64)
+        self.handle = branch.register_forward_hook(self._capture)
+
+    def _capture(self, module, args, output):
+        self.output = {key: output[key] for key in (
+            "boxes", "raw_binding", "eligible", "candidate_mask", "valid", "before_orders", "after_orders")}
+        self.output['independent_logits'] = output.get('birs_logits', output['raw_binding'][...,None]).squeeze(-1)
+        if 'fusion_gate' in output:
+            self.output['fusion_gate'] = output['fusion_gate'].detach()
+
+    def observe(self, targets, metas):
+        if self.output is None:
+            raise RuntimeError("Active BIRS v6 did not emit its ranking audit")
+        output, self.output = self.output, None
+        if 'fusion_gate' in output:
+            self.gate_totals += torch.stack((output['fusion_gate'].sum(),output['eligible'].sum())).to(self.gate_totals)
+        for bi, (target, meta) in enumerate(zip(targets, metas)):
+            h, w = meta['img_shape'][:2]
+            boxes = output['boxes'][bi].detach()
+            target = torch.as_tensor(target).reshape(-1, 4)[0].to(boxes)/boxes.new_tensor([w,h,w,h])
+            intersection = (torch.minimum(boxes[:, 2:], target[2:])-torch.maximum(boxes[:, :2], target[:2])).clamp(min=0).prod(-1)
+            union = (boxes[:, 2:]-boxes[:, :2]).clamp(min=0).prod(-1)+(target[2:]-target[:2]).clamp(min=0).prod()-intersection
+            iou = intersection/union.clamp(min=1e-6)
+            before, after = output['before_orders'][bi], output['after_orders'][bi]
+            eligible = output['eligible'][bi] & output['valid'][bi] & output['candidate_mask'][bi]
+            pool = before[eligible[before]]
+            no_evidence = not len(pool)
+            if no_evidence:
+                independent = before[output['candidate_mask'][bi, before]]
+            else:
+                independent = pool[output['independent_logits'][bi, pool].argsort(descending=True, stable=True)]
+                if self.factual_mode:
+                    remaining = before[output['candidate_mask'][bi,before] & ~eligible[before]]
+                    independent = torch.cat((independent,remaining))
+            values = []
+            for order in (before, independent, after):
+                if len(order):
+                    values.extend(((iou[order[0]] >= .5).float(), (iou[order[:5]] >= .5).any().float(), iou[order[0]]))
+                else:
+                    values.extend((iou.new_zeros(()),)*3)
+            old, new = values[0].bool(), values[6].bool()
+            row = torch.stack((iou.new_ones(()), *values, (~old & new).float(), (old & ~new).float(),
+                               iou.new_tensor(float(no_evidence))))
+            if self.factual_mode:
+                factual_correct = values[3].bool()
+                row = torch.cat((row,torch.stack(((~old & factual_correct).float(),(old & ~factual_correct).float()))))
+            self.totals += row.to(self.totals)
+
+    def close(self):
+        self.handle.remove()
+        self.output = None
+
+    def report(self, prefix, distributed):
+        if distributed:
+            torch.distributed.all_reduce(self.totals)
+            torch.distributed.all_reduce(self.gate_totals)
+        count = self.totals[0].clamp(min=1)
+        values = (100*self.totals[1:10]/count).cpu().tolist()
+        corrected, harmed, fallback = self.totals[10:13].cpu().tolist()
+        if is_main():
+            metrics = {}
+            names = ('CRS','BIRS-factual','output-'+self.ranking_mode) if self.factual_mode else ('CRS','BIRS','fusion')
+            for offset, name in enumerate(names):
+                a, b, c = values[offset*3:offset*3+3]
+                get_root_logger().info(f"BIRS v6 [{prefix}] {name}: Top-1={a:.2f}%, Top-5={b:.2f}%, box mIoU={c:.2f}%")
+                metrics.update({f"{prefix}/birs_v6/{name}/{key}": value
+                                for key, value in zip(('top1_acc','top5_acc','box_miou'), (a,b,c))})
+            get_root_logger().info(f"BIRS v6 [{prefix}]: corrected={int(corrected)}, harmed={int(harmed)}, "
+                                   f"net={int(corrected-harmed)}, no_evidence_fallback={int(fallback)}")
+            metrics.update({f"{prefix}/birs_v6/{key}": value for key,value in
+                            (('corrected',corrected),('harmed',harmed),('net',corrected-harmed))})
+            if self.factual_mode:
+                fixed,broken = self.totals[13:].cpu().tolist()
+                get_root_logger().info(f"BIRS v6 [{prefix}] factual vs CRS: corrected={int(fixed)}, "
+                                       f"harmed={int(broken)}, net={int(fixed-broken)}")
+                metrics.update({f"{prefix}/birs_v6/factual_{key}": value for key,value in
+                                (('corrected',fixed),('harmed',broken),('net',fixed-broken))})
+                if getattr(self.branch,'enable_factual_fusion',False):
+                    alpha = (float(self.gate_totals[0]/self.gate_totals[1].clamp(min=1))
+                             if getattr(self.branch,'fusion_gate_mode','scalar') == 'candidate'
+                             else float(self.branch.fusion_logit.detach().sigmoid()))
+                    get_root_logger().info(f"BIRS v6 [{prefix}] fusion alpha={alpha:.6f}")
+                    metrics[f"{prefix}/birs_v6/fusion_alpha"] = alpha
+            log_metrics(metrics)
+
+
 def evaluate_model(prefex, cfg, model, loader):
     started = time.time()
-    result = _evaluate_model(prefex, cfg, model, loader)
+    base = model.module if hasattr(model, "module") else model
+    branch = getattr(getattr(base, "head", None), "birs", None)
+    audit = None
+    if (cfg.dataset == 'AerialVG' and getattr(branch, 'version', None) == 'v6'
+            and getattr(branch, 'supervision_mode', 'legacy') in ('iou_balanced','iou')):
+        # eval() before reading active: untrained/warm-up checkpoints must use CRS.
+        model.eval()
+        if branch.active:
+            audit = BIRSV6RankingAudit(branch, list(model.parameters())[0].device)
+    try:
+        result = (_evaluate_model(prefex, cfg, model, loader, birs_audit=audit) if audit is not None
+                  else _evaluate_model(prefex, cfg, model, loader))
+        if audit is not None:
+            audit.report(prefex, cfg.distributed)
+    finally:
+        if audit is not None:
+            audit.close()
     log_evaluation(prefex, cfg.dataset, result, time.time() - started)
     return result
 
 
-def _evaluate_model(prefex, cfg, model, loader):
+def _evaluate_model(prefex, cfg, model, loader, birs_audit=None):
     model.eval()
     device = list(model.parameters())[0].device
 
@@ -212,6 +322,8 @@ def _evaluate_model(prefex, cfg, model, loader):
                 with_bbox=with_bbox,
                 with_mask=with_mask,
             )
+            if birs_audit is not None:
+                birs_audit.observe(refer_box, img_metas)
             if cfg.distributed:
                 synchronize()
                 pred_bboxes.extend(list(itertools.chain(*all_gather(predictions.pop("pred_bboxes")))))

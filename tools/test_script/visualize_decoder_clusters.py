@@ -220,7 +220,7 @@ def extract(args):
                     selection="Greedy descending detection score; strictly zero positive-area pairwise intersection",
                     confidence_threshold=None, detector_topk=None,
                     gt_usage="Offline IoU and drawing only; removed from model inputs",
-                    sampling="Uniform 30 validation rows without replacement; no GT or prediction filtering",
+                    sampling=f"Uniform {args.samples} {args.split} rows without replacement; no GT or prediction filtering",
                     coordinate_system="Clipped xyxy in original image pixels; computed via resized-image scale factors",
                     annotation_file=str(cfg.data[args.split].annsfile),
                     config_sha256=hashlib.sha256(config_path.read_bytes()).hexdigest())
@@ -254,6 +254,7 @@ def extract(args):
     def head_capture(*positional, **kwargs):
         result = original_head(*positional, **kwargs)
         captured["normalized_boxes"] = result[0]["pred_bbox_allobj"][0].detach().float().cpu().numpy()
+        captured["class_logits"] = result[0]["pred_class_allobj"][0].detach().float().cpu().numpy()
         captured["crs_scores"] = result[0]["refer_label"][0].detach().float().reshape(-1).cpu().numpy()
         if captured["crs_scores"].shape != (256,):
             raise RuntimeError("Final CRS scores are not aligned to 256 query slots")
@@ -315,7 +316,7 @@ def extract(args):
                 pair_area = max_pair_intersection(boxes_original[kept])
                 if pair_area != 0:
                     raise RuntimeError("Nonzero overlap remained after strict filtering")
-                if len(kept) < 4:
+                if len(kept) < 4 and not getattr(args,'skip_cluster_check',False):
                     raise RuntimeError("Sample #{} has only {} retained boxes; cannot form 4 clusters".format(dataset_index, len(kept)))
                 global_best = int(np.flatnonzero(valid)[np.argmax(ious[valid])])
                 retained_best = int(kept[np.argmax(ious[kept])])
@@ -330,6 +331,8 @@ def extract(args):
                               retained_best_detector_score=float(captured["foreground"][retained_best]),
                               max_retained_pair_intersection=pair_area,
                               cache="cache/{:04d}.npz".format(dataset_index))
+                record['img_shape'] = list(meta['img_shape'])
+                record['scale_factor'] = scale.tolist()
                 if adding_scores:
                     previous = existing_records[position]
                     if previous["filename"] != filename or previous["expression"] != meta["expression"]:
@@ -345,7 +348,8 @@ def extract(args):
                     np.savez_compressed(str(output / record["cache"]), features=captured["features"],
                                         boxes_xyxy=boxes_original, foreground=captured["foreground"], ious=ious,
                                         kept=kept, valid=valid, suppressed_by=suppressed_by,
-                                        crs_scores=captured["crs_scores"])
+                                        crs_scores=captured["crs_scores"],
+                                        normalized_boxes=captured['normalized_boxes'],class_logits=captured['class_logits'])
                 records.append(record)
                 print("sample #{:04d}: 256 -> {} disjoint; best IoU {:.3f} -> {:.3f}{}".format(
                     dataset_index, len(kept), ious[global_best], ious[retained_best],
@@ -780,6 +784,7 @@ def main():
     parser.add_argument("--samples", type=int, default=30)
     parser.add_argument("--seed", type=int, default=20261112)
     parser.add_argument("--workers", type=int, default=2)
+    parser.add_argument("--skip-cluster-check", action="store_true", help="Allow small proposal sets for non-clustering diagnostics")
     args = parser.parse_args()
     if args.samples < 1:
         parser.error("samples must be positive")

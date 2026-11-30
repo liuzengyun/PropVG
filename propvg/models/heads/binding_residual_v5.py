@@ -5,6 +5,7 @@ Only v5 uses a per-target nearest-neighbour pool. GT is read only by loss().
 """
 import hashlib
 import json
+import math
 
 import torch
 from torch.utils.checkpoint import checkpoint
@@ -14,19 +15,40 @@ from .binding_residual_v3 import AdaptiveBindingResidualScoring
 
 
 class LocalBindingResidualScoring(AdaptiveBindingResidualScoring):
-    def __init__(self, version="v5", neighbour_topk=8, allow_null=False, **kwargs):
+    def __init__(self, version="v5", neighbour_topk=8, allow_null=False,
+                 reference_confidence_threshold=None, use_pair_product=True,
+                 beta_multiplier=1.0, **kwargs):
         if version != "v5":
             raise ValueError("LocalBindingResidualScoring requires version='v5'")
         if isinstance(neighbour_topk, bool) or int(neighbour_topk) != neighbour_topk or neighbour_topk < 1:
             raise ValueError("BIRS v5 neighbour_topk must be a positive integer")
         if not isinstance(allow_null, bool):
             raise ValueError("BIRS v5 allow_null must be a bool")
+        if not isinstance(use_pair_product,bool):
+            raise ValueError('use_pair_product must be a bool')
+        if (isinstance(beta_multiplier, bool)
+                or not isinstance(beta_multiplier, (int, float))
+                or not math.isfinite(beta_multiplier) or beta_multiplier < 0):
+            raise ValueError('beta_multiplier must be a finite non-negative number')
+        if reference_confidence_threshold is not None:
+            if (isinstance(reference_confidence_threshold,bool)
+                    or not math.isfinite(reference_confidence_threshold)
+                    or not 0 <= reference_confidence_threshold <= 1):
+                raise ValueError('reference_confidence_threshold must be None or a finite value in [0,1]')
         # This experiment changes reference retrieval, not the v3 objective.
         if kwargs.get("cf_loss_weight", 0) != 0 or kwargs.get("attention_soft_mix", 0) != 0:
             raise ValueError("BIRS v5 keeps cf_loss_weight=0 and attention_soft_mix=0")
         super().__init__(version="v3", **kwargs)
         self.version, self.neighbour_topk = "v5", int(neighbour_topk)
         self.allow_null = allow_null
+        self.reference_confidence_threshold = reference_confidence_threshold
+        self.use_pair_product = use_pair_product
+        # Fixed train/eval coefficient, not a learned parameter or state buffer.
+        # Default 1 preserves old checkpoints and their learned beta unchanged.
+        self.beta_multiplier = float(beta_multiplier)
+        if not use_pair_product:
+            dim=self.pair_encoder[0].out_features
+            self.pair_encoder[0]=torch.nn.Linear(3*dim,dim)
         policy = dict(parent_signature=self.policy_signature.tolist(), version="v5",
                       neighbour_topk=self.neighbour_topk, distance="image_short_side_center_l2",
                       overlap="target_reference_iou_exact_zero", references="nearest_after_topk_nms",
@@ -37,9 +59,24 @@ class LocalBindingResidualScoring(AdaptiveBindingResidualScoring):
         if not self.allow_null:
             policy.update(attention="stable_sparsemax_real_references_only_v1",
                           null="empty_pool_fallback_only", allow_null=False)
+        if reference_confidence_threshold is not None:
+            policy.update(reference_confidence_threshold=float(reference_confidence_threshold),
+                          reference_confidence_rule='strict_gt_after_topk_nms_before_nearest_v1')
+        if not use_pair_product:
+            policy['pair_encoder']='concat_target_reference_geometry_without_product_v1'
         digest = hashlib.sha256(json.dumps(policy, sort_keys=True).encode()).digest()
         self.policy_signature.copy_(torch.tensor(list(digest), dtype=torch.uint8))
         self.schema_version.fill_(6 if self.allow_null else 7)
+        if reference_confidence_threshold is not None or not use_pair_product:
+            self.schema_version.fill_(15)
+
+    @torch.no_grad()
+    def select_references(self, boxes, classes, valid):
+        """Detector Top-K/NMS first; filter before target-local distance ranking."""
+        indices,keep,picked,confidence=super().select_references(boxes,classes,valid)
+        if self.reference_confidence_threshold is not None:
+            keep &= confidence > self.reference_confidence_threshold
+        return indices,keep,picked,confidence
 
     @staticmethod
     def sparse_weights(logits, allowed):
@@ -72,12 +109,18 @@ class LocalBindingResidualScoring(AdaptiveBindingResidualScoring):
         keep = legal.gather(-1, ids)
         return ids, keep, distance.gather(-1, ids).masked_fill(~keep, 0)
 
+    def _encode_local_pair(self, target, reference, geometry):
+        """Three-part opt-in; absent settings retain archived four-part binding."""
+        parts=(target,reference,geometry)
+        if self.use_pair_product:
+            parts=parts+(target*reference,)
+        return self.pair_encoder(torch.cat(parts,-1))
+
     def _score_local(self, target, reference, geometry, text, padding, sentence, legal):
         # Unlike v3, reference already has a target axis: [B,K,H,D], H<=8.
         b, k, h, d = geometry.shape
         target_expanded = target[:, :, None].expand(-1, -1, h, -1)
-        pair = self.pair_encoder(torch.cat((target_expanded, reference, geometry,
-                                           target_expanded*reference), -1))
+        pair = self._encode_local_pair(target_expanded,reference,geometry)
         tokens = pair.reshape(b*k, h, d)
         t = text[:, None].expand(-1, k, -1, -1).reshape(b*k, text.shape[1], d)
         mask = padding[:, None].expand(-1, k, -1).reshape(b*k, -1)
@@ -218,6 +261,8 @@ class LocalBindingResidualScoring(AdaptiveBindingResidualScoring):
     def _fuse_binding(self, logits, scores, evidence, eligible, selected):
         """Historical v5 arithmetic; v6 overrides fusion without changing retrieval."""
         strength = self.max_strength*self.strength_logit.sigmoid()
+        if self.beta_multiplier != 1.0:
+            strength = strength*self.beta_multiplier
         selected_delta = evidence*strength
         if not self.training and int(self.trained_steps) == 0:
             selected_delta = selected_delta*0
@@ -225,3 +270,16 @@ class LocalBindingResidualScoring(AdaptiveBindingResidualScoring):
         final = logits.squeeze(-1)+delta
         probability = torch.where(delta == 0, scores.squeeze(-1), final.sigmoid())
         return strength, delta, final, probability
+
+    def loss(self, output, targets, img_metas, refer_labels):
+        losses,metrics=super().loss(output,targets,img_metas,refer_labels)
+        # v6 owns its own count reduction. Do not change its diagnostics or
+        # introduce another collective when it calls this method for metrics.
+        if self.version == 'v5':
+            batch=output['valid'].new_tensor(len(img_metas),dtype=torch.float32)
+            counts=torch.stack(((metrics['corrected'].detach()*batch).round(),
+                                (metrics['harmed'].detach()*batch).round(),batch))
+            if torch.distributed.is_available() and torch.distributed.is_initialized():
+                torch.distributed.all_reduce(counts)
+            metrics.update(corrected_count=counts[0],harmed_count=counts[1],batch_samples=counts[2])
+        return losses,metrics
