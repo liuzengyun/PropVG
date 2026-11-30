@@ -209,7 +209,7 @@ class BIRSV4Tests(unittest.TestCase):
 
     def test_v3_matches_designated_experiment_exactly(self):
         # The designated experiment includes the user's full-CRS-weight change.
-        archive = (Path(__file__).resolve().parents[1] / 'work_dir/aerialvg/PropVG-birs3+bcem8'
+        archive = (Path(__file__).resolve().parents[2] / 'work_dir/aerialvg/PropVG-birs3+bcem8'
                    / '20261118_084936+val_top1=71.68+val_top5=89.59+val_miou=62.23+test_top1=71.29+test_top5=90.71+test_miou=61.74'
                    / 'propvg/models/heads/binding_residual_v3.py')
         if not archive.is_file():

@@ -119,7 +119,7 @@ class CompactV5Tests(unittest.TestCase):
                 self.branch(beta_multiplier=value)
 
     def test_v6_matches_archived_implementation_after_shared_helper_refactor(self):
-        paths=list((Path(__file__).resolve().parents[1]/'work_dir/aerialvg/PropVG-birs6').glob(
+        paths=list((Path(__file__).resolve().parents[2]/'work_dir/aerialvg/PropVG-birs6').glob(
             '20261129_001324*/propvg/models/heads/binding_residual_v6.py'))
         if not paths:self.skipTest('Archived current v6 experiment unavailable')
         path=paths[0]

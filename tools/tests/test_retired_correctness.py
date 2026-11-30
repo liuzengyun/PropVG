@@ -50,7 +50,7 @@ class RetiredCorrectnessTests(unittest.TestCase):
             build_head(dict(self.options(),enable_correctness=True))
 
     def test_files_configs_and_runtime_no_longer_contain_head(self):
-        root=Path(__file__).resolve().parents[1]
+        root=Path(__file__).resolve().parents[2]
         for filename in ('configs/aerialvg/PropVG-aerialvg.py','configs/aerialsense/PropVG-aerialsense.py'):
             cfg=Config.fromfile(str(root/filename))
             for values in (cfg,cfg.model.head):
@@ -86,7 +86,7 @@ class RetiredCorrectnessTests(unittest.TestCase):
         with patch('propvg.apis.test.extract_data',side_effect=lambda x:x), \
              patch('propvg.apis.test.get_root_logger'),patch('propvg.apis.test.log_evaluation'):
             self.assertEqual(evaluate_model('val',cfg,model,Loader()),(50.,100.,50.))
-        spec=importlib.util.spec_from_file_location('grounding_eval_tool',Path(__file__).with_name('eval_aerialvg.py'))
+        spec=importlib.util.spec_from_file_location('grounding_eval_tool',Path(__file__).resolve().parents[1]/'eval_aerialvg.py')
         evaluator=importlib.util.module_from_spec(spec);spec.loader.exec_module(evaluator)
         with patch.object(evaluator,'extract_data',side_effect=lambda x:x):
             self.assertEqual(evaluator.evaluate(model,Loader()),(50.,100.,50.))

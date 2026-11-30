@@ -1,6 +1,6 @@
 """CPU checks for sector geometry, radial recurrence, sparse/null selection and CRS.
 
-Run from the repository root: PYTHONPATH=. python tools/test_bcem.py
+Run from the repository root: PYTHONPATH=.:tools python tools/tests/test_bcem.py
 """
 import copy
 import math

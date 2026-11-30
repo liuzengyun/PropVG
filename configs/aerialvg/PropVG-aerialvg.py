@@ -5,7 +5,7 @@ from propvg.datasets.aerialvg import AerialVG  # noqa: F401
 from propvg.datasets.aerialvg_pipeline import LoadAerialVGAnnotations  # noqa: F401
 del AerialVG, LoadAerialVGAnnotations
 
-work_dir = "/media/vision/lzy/PropVG/work_dir/aerialvg/PropVG-bcem8"
+work_dir = "/media/vision/lzy/PropVG/work_dir/aerialvg/PropVG-birs7"
 
 # AerialVG provides one referred target (regions[0]); optional additional
 # region boxes serve only as proposal/teacher-style supervision.
@@ -65,11 +65,11 @@ detector_topk = 64
 # v5：置信度>0.2后取最近最多4个零重叠参考、三项关系编码、文本稀疏筛选；保留v3两项BCE。
 # v6：事实定位BCE + 反事实辅助 + 可学习概率融合；全部新增损失与CRS/前序隔离。
 # v7：v5评分器移除候选外观直接输入；新增同簇正负绑定排序，联合训练。
-enable_birs = False
+enable_birs = True
 # 两模块均仅编码单位方向(x,y)和log(1+短边归一化中心距离)。
 # 旧配置缺省为legacy；复测旧9维模型时将此项设为"legacy"。
 geometry_mode = "direction_distance"
-birs_version = "v5"  # "v1" / "v2" / "v3" / "v4" / "v5" / "v6" / "v7"；旧版本默认不变。
+birs_version = "v7"  # "v1" / "v2" / "v3" / "v4" / "v5" / "v6" / "v7"；旧版本默认不变。
 birs_num_groups = 8  # v1/v3/v4/v5/v7使用；不是只保留得分最高的一簇。
 birs = dict(version=birs_version, geometry_mode=geometry_mode, target_topn=5,
             num_groups=birs_num_groups, kmeans_iters=6,  # 仅v1使用。
@@ -148,7 +148,7 @@ if birs_version == "v6":
 
 # 背景信息嵌入的候选增强模
 # Candidate background enhancement before CRS; disable for the PropVG baseline.
-enable_bcem = True
+enable_bcem = False
 bcem_sampling_mode = "ray"
 bcem_num_rays = 8
 # True: 避让原检测器置信度Top64预测框；同方向同距离段就近重采样，无位置则丢弃。

@@ -47,7 +47,7 @@ class RetiredRelationRefinementTests(unittest.TestCase):
             build_head(dict(self.options(),enable_relation_refinement=True))
 
     def test_configuration_and_runtime_have_no_branch(self):
-        root=Path(__file__).resolve().parents[1]
+        root=Path(__file__).resolve().parents[2]
         cfg=Config.fromfile(str(root/'configs/aerialvg/PropVG-aerialvg.py'))
         for values in (cfg,cfg.model.head):
             self.assertNotIn('enable_relation_refinement',values)

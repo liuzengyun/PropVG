@@ -59,7 +59,7 @@ class BIRSV6ScheduleTests(unittest.TestCase):
         self.assertFalse(active.active)
 
     def test_legacy_first_v6_state_policy_and_forward_unchanged(self):
-        root = Path(__file__).resolve().parents[1]
+        root = Path(__file__).resolve().parents[2]
         archive = root/'work_dir/aerialvg/PropVG-birs6/20261127_104545/propvg/models/heads/binding_residual_v6.py'
         if not archive.exists(): self.skipTest('First-v6 archive unavailable')
         namespace = {'__name__':'propvg.models.heads._archived_first_v6','__package__':'propvg.models.heads'}

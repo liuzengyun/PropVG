@@ -225,7 +225,7 @@ class BIRSV5Tests(unittest.TestCase):
             with self.assertRaises(ValueError):self.branch(**kwargs)
 
     def test_configuration_v3_kept_and_v5_selectable(self):
-        path=Path(__file__).resolve().parents[1]/'configs/aerialvg/PropVG-aerialvg.py'
+        path=Path(__file__).resolve().parents[2]/'configs/aerialvg/PropVG-aerialvg.py'
         source=path.read_text();old={};new={}
         select=lambda version: re.sub(r'(?m)^birs_version = "[^"]+"', 'birs_version = "'+version+'"', source)
         exec(compile(select('v3'),str(path),'exec'),old)
@@ -239,7 +239,7 @@ class BIRSV5Tests(unittest.TestCase):
             self.assertEqual(old[key],new[key])
 
     def test_explicit_legacy_policy_matches_archived_v5(self):
-        root=Path(__file__).resolve().parents[1]
+        root=Path(__file__).resolve().parents[2]
         archives=list((root/'work_dir/aerialvg/PropVG-birs5+bcem8').glob(
             '20261120_161005*/propvg/models/heads/binding_residual_v5.py'))
         if not archives:self.skipTest('Archived first v5 experiment unavailable')

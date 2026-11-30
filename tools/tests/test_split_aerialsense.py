@@ -6,7 +6,7 @@ import sys
 import unittest
 from pathlib import Path
 
-sys.path.insert(0, str(Path(__file__).resolve().parent))
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from split_aerialsense import (SOURCES, balanced_assignment, build_units,
                               make_payload, scene_key, serialize_payload)
 

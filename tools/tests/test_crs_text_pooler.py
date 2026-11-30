@@ -1,6 +1,6 @@
 """Regression checks for CRS sentence pooling with integer padding masks.
 
-Run from the repository root: PYTHONPATH=. python tools/test_crs_text_pooler.py
+Run from the repository root: PYTHONPATH=.:tools python tools/tests/test_crs_text_pooler.py
 """
 import os
 import unittest

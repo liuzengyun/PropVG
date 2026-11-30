@@ -14,7 +14,7 @@ import numpy as np
 import torch
 from mmcv import Config
 # A vendored detectron2 also exposes a top-level `tools` package.
-spec = importlib.util.spec_from_file_location("propvg_training_runner_test", Path(__file__).with_name("train.py"))
+spec = importlib.util.spec_from_file_location("propvg_training_runner_test", Path(__file__).resolve().parents[1]/"train.py")
 runner = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(runner)
 

@@ -200,7 +200,7 @@ class BIRSV7Tests(unittest.TestCase):
         with self.assertRaises(ValueError):_validate_birs_checkpoint(wrap(a),oldstate)
 
     def test_config_selection_and_legacy_default_preserved(self):
-        path=Path(__file__).resolve().parents[1]/'configs/aerialvg/PropVG-aerialvg.py'
+        path=Path(__file__).resolve().parents[2]/'configs/aerialvg/PropVG-aerialvg.py'
         source=path.read_text();old={};new={}
         exec(compile(source,str(path),'exec'),old)
         exec(compile(re.sub(r'(?m)^birs_version = "[^"]+"','birs_version = "v7"',source),str(path),'exec'),new)

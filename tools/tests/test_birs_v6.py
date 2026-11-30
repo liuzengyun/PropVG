@@ -260,7 +260,7 @@ class BIRSV6Tests(unittest.TestCase):
         with self.assertRaises(ValueError): _validate_birs_checkpoint(wrapper, incompatible)
 
     def test_v6_config_preserves_other_user_settings(self):
-        path = Path(__file__).resolve().parents[1]/'configs/aerialvg/PropVG-aerialvg.py'
+        path = Path(__file__).resolve().parents[2]/'configs/aerialvg/PropVG-aerialvg.py'
         source = path.read_text(); old = {}; new = {}
         select=lambda version: re.sub(r'(?m)^birs_version = "[^"]+"', 'birs_version = "'+version+'"', source)
         exec(compile(select('v5'),str(path),'exec'),old)

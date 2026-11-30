@@ -46,7 +46,7 @@ class RetiredCRVTests(unittest.TestCase):
             build_head(dict(self.options(),enable_crv=True))
 
     def test_files_configs_and_training_no_longer_contain_crv(self):
-        root=Path(__file__).resolve().parents[1]
+        root=Path(__file__).resolve().parents[2]
         for filename in ('configs/aerialvg/PropVG-aerialvg.py','configs/aerialsense/PropVG-aerialsense.py'):
             cfg=Config.fromfile(str(root/filename))
             for values in (cfg,cfg.model.head):
