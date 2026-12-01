@@ -1,3 +1,12 @@
+
+
+
+
+python -m http.server 8000 --bind 0.0.0.0
+
+
+
+
 # PropVG: End-to-End Proposal-Driven Visual Grounding with Multi-Granularity Discrimination
 
 ## Updates

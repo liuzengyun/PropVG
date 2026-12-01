@@ -33,6 +33,7 @@ from .binding_residual_v4 import CompetitiveBindingResidualScoring
 from .binding_residual_v5 import LocalBindingResidualScoring
 from .binding_residual_v6 import ProbabilityBindingResidualScoring
 from .binding_residual_v7 import ReferenceOnlyBindingResidualScoring
+from .binding_residual_v8 import CandidateBindingResidualScoring
 
 
 class GlobalCrossAttention(nn.Module):
@@ -612,7 +613,8 @@ class REFHead(nn.Module):
                           "v4": CompetitiveBindingResidualScoring,
                           "v5": LocalBindingResidualScoring,
                           "v6": ProbabilityBindingResidualScoring,
-                          "v7": ReferenceOnlyBindingResidualScoring}.get(
+                          "v7": ReferenceOnlyBindingResidualScoring,
+                          "v8": CandidateBindingResidualScoring}.get(
                               options.get("version"), BindingInteractionResidualScoring)
                 self.birs = branch(hidden_channels=hidden_channels, **options)
 
@@ -645,7 +647,7 @@ class REFHead(nn.Module):
     def _binding_residual(self, queries, boxes, classes, text, text_mask, scores, logits,
                           img_metas, decoder_queries, decoder_boxes, decoder_classes, source_indices):
         # Grab may prune targets, but must not remove the original reference pool.
-        original_references = self.enable_grab or self.enable_detector_topk or self.birs.version in ("v3", "v4", "v5", "v6", "v7")
+        original_references = self.enable_grab or self.enable_detector_topk or self.birs.version in ("v3", "v4", "v5", "v6", "v7", "v8")
         return self.birs(
             queries, boxes, classes, text, text_mask, scores, logits, img_metas,
             reference_queries=self.refer_adapter(decoder_queries) if original_references else queries,
@@ -897,7 +899,7 @@ class REFHead(nn.Module):
                     and self.birs.ranking_mode == 'crs'):
                 refer_score, ranking_priority = refer_label, None
             birs_losses, birs_metrics = self.birs.loss(binding, targets["bbox"], img_metas, target_gt_refer)
-            if self.birs.version in ("v3", "v4", "v5", "v6", "v7"):
+            if self.birs.version in ("v3", "v4", "v5", "v6", "v7", "v8"):
                 # Replace, not add another complete localization objective.
                 crs_loss = birs_losses.pop("loss_birs_crs", None)
                 if not getattr(self.birs, "isolate_upstream", False):
@@ -921,7 +923,7 @@ class REFHead(nn.Module):
         }
         if ranking_priority is not None:
             pred_dict["ranking_priority"] = ranking_priority.detach()
-        if ranking_priority is not None and self.birs.version in ("v3", "v4", "v5", "v6", "v7"):
+        if ranking_priority is not None and self.birs.version in ("v3", "v4", "v5", "v6", "v7", "v8"):
             pred_dict["candidate_output_mask"] = binding["output_mask"].detach()
         return loss_dict, pred_dict, extra_dict
 
@@ -1054,6 +1056,6 @@ class REFHead(nn.Module):
         }
         if ranking_priority is not None:
             pred_dict["ranking_priority"] = ranking_priority.detach()
-        if ranking_priority is not None and self.birs.version in ("v3", "v4", "v5", "v6", "v7"):
+        if ranking_priority is not None and self.birs.version in ("v3", "v4", "v5", "v6", "v7", "v8"):
             pred_dict["candidate_output_mask"] = binding["output_mask"].detach()
         return pred_dict, extra_dict
