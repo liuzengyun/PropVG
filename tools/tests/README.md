@@ -38,6 +38,19 @@ PYTHONPATH=.:tools python tools/tests/test_birs.py
 保留`tools`路径是为了验证脚本仍能导入原位置的数据处理/分析工具。
 部分第三方依赖也有同名`tools`包，因此不推荐使用`python -m unittest tools.tests...`。
 
+## BIRS v9验证
+
+```bash
+PYTHONPATH=.:tools:tools/tests python -m unittest test_birs_v9 -v
+
+# 可选：本机两个CPU进程，无GPU；验证不均衡监督、checkpoint和DDP连续三步。
+GLOO_SOCKET_IFNAME=lo PYTHONPATH=.:tools:tools/tests python tools/tests/test_birs_v9.py --ddp-smoke
+```
+
+v9检查包含直接执行加入v9之前Git源码的BASE/v1–v8对照，逐值比较初始化、损失、梯度及推理。
+如果当前HEAD已包含v9，该历史源码检查会明确跳过；应切换比较来源到加入v9之前的commit后复验，
+不能将跳过解读为历史版本对照通过。其他v9数学、组合路径和训练/测试检查仍照常执行。
+
 ## 迁移前的已知检查结果
 
 2026-11-30，迁移前全量运行351项测试，原有`test_crs_text_pooler.py`报告7处失败

@@ -1,5 +1,257 @@
 # 航拍视觉指代的文本条件竞争集合与关系绑定细化（BIRS）
 
+## 第九版 v9：反事实绑定引导的 CRS 内部定位（2026-12-02）
+
+### 1. 动机与边界
+
+航拍密集场景中，多个外观相似的候选可能都匹配类别、颜色等描述。v9保留CRS的完整
+匹配能力，但在评分前检查：**参考物语义与相对位置的正确绑定，是否比同一组参考物的
+错误位置绑定更支持当前目标假设？** 这个差值用于调节候选自身表示及CRS内部的评分融合，
+不是在CRS之后另加一个残差分数、再重排序一次。
+
+“反事实”在这里严格指有限的特征级语义—几何重绑定对照，不是物理场景生成，也不证明
+识别了真实因果效应。无需解析文本、额外参考物标注或外部预训练模型。
+BCEM仍是独立的前置背景增强；v9不修改BCEM，不从BCEM采样点构建参考池。
+
+### 2. 开关与版本隔离
+
+`configs/aerialvg/PropVG-aerialvg.py`及`configs/aerialsense/PropVG-aerialsense.py`均增加v9选项。
+为避免改变正在使用的实验，原文件仍保持原来的`enable_birs`与`birs_version`选择；开启时修改：
+
+```python
+enable_birs = True
+birs_version = "v9"
+```
+
+必须在配置源文件里修改这两个顶层变量，让后面的Python条件块生成正确的`model.head.birs`；
+**不能只用命令行覆盖顶层`birs_version`**，因为配置已经执行完成，条件块不会再次执行。
+建议同时换一个新的`work_dir`，避免与v8日志混淆。
+
+v9配置独立，不复用v8的`beta_multiplier / initial_strength / max_strength / final_mix /
+seed_topk / min_targets / max_targets`。v1–v8类、损失、策略签名和checkpoint结构未修改。
+`enable_birs=False`时不构建v9、不消耗其随机数、不传入CRS额外条件。
+
+### 3. 整体数据流与维度
+
+记实际送入定位的候选数为`N`，原检测器候选数为`Q`，批量`B`，文本长度`L`，
+关系隐藏维度`D=128`，参考池`R<=64`，每候选局部参考槽`H<=4`，对照次数`P=2`。
+无额外筛选时`N=Q`，例如AerialVG的256或AerialSense的128；Grab/检测Top-K开启时，
+`N`沿用这些已有模块的输出，v9不额外丢弃任何候选。
+
+```text
+Decoder ──→ 原始参考分支：refer_adapter → 检测Top64 → NMS → 置信度>0.2
+   │                                                    │
+   └→ 可选Grab / 检测Top-K → refer_adapter → 可选BCEM → q[B,N,256]
+                                                        │
+           q.detach() → 8组确定性外观聚类                 │
+                                                        ↓
+              每候选最近、零重叠、排除自身的最多4个参考
+                         ↓
+              候选+参考+几何，完整文本引导的共享支持评分器
+                         ↓
+              真实支持 A − 有效几何置换支持均值 C = d[B,N]
+                         ↓
+              同簇有效候选间均值中心化 dhat[B,N]
+                    ┌────┴───────────────────┐
+                    ↓                        ↓
+         qtilde=(1+tanh(dhat))*q       gamma*dhat
+                    │                        │
+                    └→ CRS注意力 → 句/词分数 → CRS内部句/词融合权重
+                                                  ↓
+                                         全N个最终定位分数[B,N,1]
+```
+
+所有参考选择、聚类、框处理和置换均不接触GT。GT只用于原检测/定位损失和辅助绑定损失。
+整条前向只调用一次CRS；没有“先跑CRS再选择目标”的循环依赖。
+
+### 4. 每一步的操作与目的
+
+**步骤一：保留外观分组，但不用它筛掉候选。** 对当前定位特征`q[B,N,256]`执行截断梯度的
+确定性球面K-means，得到`groups[B,N]`。默认8组、6次迭代；不足8个候选则减少实际组数。
+目的：只在相似候选内比较关系绑定强弱，不再让某一簇决定能否输出。
+聚类输入是BCEM之后、进入v9之前的定位特征，并不是保证纯外观的表征。
+
+**步骤二：为每个候选找参考。** 原始Decoder query经同一个`refer_adapter`得到
+`[B,Q,256]`，不经过BCEM。检测softmax前景置信度取Top64，先NMS（IoU>=0.8抑制），
+再过滤置信度严格`>0.2`，不补回Top64之外的框。针对每个目标，排除原始query ID相同者及
+任意IoU>0的参考，在剩余参考中按中心距离取最近最多4个。参考之间只做上述NMS，并非
+要求彼此IoU都为0；“零重叠”指目标—参考。
+目的：保持候选相关的局部上下文，避免自身/重复框充当参考；缺少参考时允许安全退化。
+
+**步骤三：编码语义与位置绑定。** 候选、参考、完整文本分别经Linear映射至128维。
+默认几何为3维：单位方向`(ux,uy)`与`log(1+中心距离)`，距离按有效图像短边归一化，
+不使用padding宽高。几何MLP为`3→128→128`。
+每对拼接`[候选128;参考128;几何128]`得到`[B,N,H,384]`，经过
+`Linear(384,128)+GELU+LayerNorm`，再用4头交叉注意力读取全部有效文本token，残差LayerNorm。
+对H个关系token通过线性证据头和masked sparsemax得到稀疏权重，汇聚为`[B,N,128]`。
+拼接`[候选128;有效文本均值128;关系汇聚128]`，经`384→128→1`的支持MLP输出`A[B,N]`。
+目的：让评分依赖具体参考语义与具体相对位置的绑定，而非独立求平均。
+有参考时不设可学习null；无参考时使用零值fallback，并禁止该候选产生干预作用。
+
+**步骤四：只打乱几何绑定。** 保持候选、文本、参考集合和参考特征不变，仅在合法参考槽之间
+做确定性非恒等循环置换，共享同一个评分器得到`C[B,N,P]`。
+若某次置换没有改变合法槽内的几何（最大维度差<=1e-6），该对照无效，不进入均值。
+少于2个参考、没有有效置换、退化框或无有效文本时，设`d=0`，辅助绑定监督也跳过。
+
+\[
+d_j=A_j-\frac{\sum_p m_{jp} C_{jp}}{\max(1,\sum_p m_{jp})},
+\qquad m_{jp}\in\{0,1\}.
+\]
+
+仅在有效候选上应用此式，其他候选强制为0。目的：扣除同一候选及参考外观共同产生的支持，
+保留正确语义—位置绑定相对于错误绑定的额外证据。有限置换不是全部排列的均匀期望。
+
+**步骤五：同簇中心化，不做标准差归一化。** 对每个外观组中具有有效对照的候选计算：
+
+\[
+\widehat d_j=d_j-\frac{1}{|E_{g(j)}|}\sum_{k\in E_{g(j)}}d_k.
+\]
+
+`E_g`是该组有效绑定候选集合；`|E_g|<=1`时该组`dhat=0`，无效候选也为0。
+目的：比较相似候选的相对关系证据，避免无效候选稀释组均值。
+不除标准差，避免把接近0的随机差异放大成强证据。`center_by_cluster=False`可消融中心化，
+此时仍保留聚类用于同簇负样本选择。
+
+**步骤六：增强内容只有候选自身。**
+
+\[
+c_j=1+\tanh(\widehat d_j),\qquad \widetilde q_j=c_jq_j,\qquad 0<c_j<2.
+\]
+
+目的：有更强绑定证据的候选增强自身，反之抑制自身；不额外注入参考向量、背景向量或新的FFN。
+只在CRS入口乘一次，不在每层重复放大。`rescale_queries=False`可单独关闭这条路径。
+浮点极限下tanh可能饱和至边界，因此数值实现中倍率可接近或达到0/2，不把其当成严格数值界。
+
+**步骤七：分差真正进入CRS内部，而不只停留在特征增强。** 原CRS的注意力、FFN、温度及
+句子/词相似度计算保持不变，得到句级`z_sent[B,N,1]`和词级`z_word[B,N,1]`。
+原来的文本级融合logit为`a(T)=refer_linear(text_pool(T))`，v9变成：
+
+\[
+w_j=\sigma\big(a(T)+\gamma\widehat d_j\big),\qquad
+z_j=w_jz_j^{sent}+(1-w_j)z_j^{word},\qquad p_j=\sigma(z_j).
+\]
+
+目的：把原来整张图共享的句/词混合权重变成候选相关的关系条件权重。
+`gamma`为可学习标量，从0开始；`calibrate_crs=False`关闭此路径。
+**没有`z_CRS+beta*d`、没有概率插值、没有后置重排。** 这个调节只是在两类原CRS分数之间
+选择，并不能保证分差为正的候选最终分数必然变高；必须通过消融验证这种作用是否有效。
+
+### 5. 初始化、监督与梯度
+
+支持MLP最后一层权重及bias初始化为0，其余评分器层正常初始化。因此初始`A=C=0`、
+`d=dhat=0`、`c=1`；加上`gamma=0`，初始化v9在相同CRS权重/输入下与原CRS输出一致。
+只把最后一层置零，不能把整个支持网络都置零。第一步上游关系层梯度可能为0，最后一层先学习，
+后续梯度再进入关系编码器；这不是分阶段训练，也没有按`trained_steps`关闭推理。
+
+**原定位BCE不改权重、不复制一份。** `REFHead.forward_train`原`loss_refer`代码原样保留：
+对实际全部N个定位query计算概率BCE，乘原配置`loss_weight['refer']`，并非只计算有效关系候选。
+检测器的全部Q个框及各Decoder层仍按原检测损失训练，不因v9筛掉候选或降低权重。
+掩码/Grab过滤损失、teacher/辅助GT开关均保持原逻辑。
+
+**唯一新增损失：同簇绑定排序。** 正候选需满足原Hungarian refer标签=1且与refer GT IoU>=0.5；
+负候选需标签=0且与GT IoU严格等于0，并与正候选同簇、都有有效反事实对照。
+从合法负候选中，按本次最终CRS分数（截断梯度）取最多8个困难负样本。
+GT只取原refer GT，其他GT/teacher框不参与绑定标签。
+
+\[
+\mathcal L_{bind}=\lambda_{bind}\,
+\operatorname{Mean}_{\text{有效图像}}
+\operatorname{Mean}_{j^+}
+\operatorname{Mean}_{j^-}\operatorname{softplus}(d_{j^-}-d_{j^+}),
+\quad \lambda_{bind}=0.1.
+\]
+
+无合法正负对时新增损失为图连接的0，不影响原定位BCE。多卡按全局有效图像数归一化，
+并补偿DDP平均梯度；某张卡无配对也参与同一次计数规约，保留参数图连接避免未使用参数问题。
+总损失为原PropVG/Grab目标加`loss_birs_binding`，**没有前置支持BCE、额外融合BCE或门控损失。**
+
+默认`detach_inputs=False`联合训练：
+
+- 原定位BCE → CRS → 自身缩放/内部融合 → v9评分器，以及候选、参考、文本前序网络。
+- 绑定排序 → v9支持网络 → 候选、参考、文本前序网络；不直接训练CRS参数或gamma，困难负样本选择无梯度。
+- query缩放会经过CRS候选自注意力，因此一个候选变化可以间接影响其他候选。
+- 聚类、Top-K/NMS、参考选择、预测框几何和置换本来就是截断/离散路径，不对框坐标求导。
+
+`detach_inputs=True`仅作为消融：v9和共享CRS都仍训练，但本评分路径的候选/参考/文本输入
+不向上游回传；它**不是**“固定原CRS只训练v9”，也不承诺与原训练轨迹完全相同。
+
+### 6. 推理、checkpoint和运行
+
+推理与训练使用同样的参考检索、聚类、几何对照和CRS内部调节，不需要GT。
+输出全部N个候选，并保留`refer_logits`给已有后处理排序，避免sigmoid饱和导致排序精度损失；
+Top-1/Top-5/box mIoU定义不变。旧版本不新增该输出字段，继续原后处理路径。
+
+v9类为`CounterfactualCRSScoring`，schema18；参数仍分别保存在`head.birs.*`和`head.mrsm.*`。
+CRS仅由REFHead注册一次，不在BIRS内部重复注册。保存/加载仍走原checkpoint工具。
+v9与v8结构不同，不能把v8权重直接作为v9完整断点续训；旧实验请用原保存配置测试。
+无BIRS的BASE可用现有`--finetune-from BASE.pth`初始化新实验（从新训练进度开始），
+或用现有`--base-birs-resume-from BASE.pth`恢复有优化器状态的BASE训练进度；BCEM/Grab等前序配置必须匹配。
+
+修改配置开启v9后，从仓库根目录运行（不修改用户现有多卡脚本）：
+
+```bash
+CUDA_VISIBLE_DEVICES=1 PYTHONWARNINGS=ignore python tools/train.py configs/aerialvg/PropVG-aerialvg.py
+
+CUDA_VISIBLE_DEVICES=2,3 PYTHONWARNINGS=ignore python -m torch.distributed.run \
+  --nproc_per_node=2 --master_port=29509 tools/train.py \
+  configs/aerialvg/PropVG-aerialvg.py --launcher pytorch
+```
+
+AerialSense替换为`configs/aerialsense/PropVG-aerialsense.py`。
+完整checkpoint测试沿用`python tools/test.py 原配置.py --load-from 模型.pth`；
+必须使用保存的v9配置和一致的两路开关，策略不匹配会显式报错。
+
+### 7. 可验证接口与风险
+
+```python
+with model.head.birs.diagnostics():
+    # 正常模型前向后读取extra_dict['birs_samples']
+    ...
+```
+
+包括：`groups`、`valid`、`eligible`（有有效置换）、`effective`（中心化后可作用）、
+`raw_binding`、`centered_binding`、`query_scale`、`crs_gamma`、
+`selected_support/selected_controls/control_valid`、每候选参考原query ID、参考置信度、
+真实参考注意力，以及CRS句/词logit和实际`sentence_weight`。
+损失阶段增加实际正负配对及refer标签，便于核查GT未进入前向。
+普通训练不把这些大张量复制到CPU；仅显式诊断上下文采集，避免日常训练同步开销。
+日志按原`log_interval`输出`loss_birs_binding`、绑定样本/配对/胜率/均值差、中心化幅度、
+query倍率均值、gamma等；不会伪造“改对/改错”计数，因为v9没有第二次原CRS前向。
+其中query倍率均值可能接近1并不代表无效，应结合`centered_abs`及诊断的倍率分布观察。
+
+必须验证的局限：
+
+1. 标量缩放可能被CRS LayerNorm部分抵消；内部句/词分数也可能相近，使gamma路径作用有限。
+   两个路径开关可单独消融，不能仅凭设计断言增益。
+2. 参考漏检、没有可用参考、同簇只有一个有效候选时会退化；关注`eligible/effective`和绑定配对数量。
+3. 外观聚类可能不符合语言歧义集合；尤其BCEM已改变query表征，因此需对比不中心化版本。
+4. 错误几何可能仍满足完整文本，或者描述没有关系、标注有多解；绑定排序不保证所有样本有因果辨识力。
+5. v9对全部候选计算支持，计算量高于只处理Top-N的v8。按`chunk_size`分块、共享参考投影、
+   保持无dropout评分器和梯度checkpoint；更小chunk省峰值显存但可能增加运行时间。
+6. 零初始化保护初始前向，不保证训练后不伤害原模型；联合训练和总梯度裁剪仍会改变前序训练轨迹。
+7. 原CRS文本pooler和词级padding处理刻意保留旧行为以兼容原模型；不能把本次实现视为其全局修复。
+8. 这里明确加入一次0.1绑定排序监督，需要单独消融`binding_loss_weight=0`，区分结构变化和新增监督收益。
+
+代码与回归测试：`propvg/models/heads/binding_residual_v9.py`、`REFHead.py`、
+`tools/tests/test_birs_v9.py`。本节的验证结果以本次实际测试报告为准，不沿用旧章节的历史测试数量。
+
+### 8. 本次实现验证记录
+
+- v9专项18项通过：CRS仅前向一次、零初始化一致性、两条路径可独立开关、簇中心化公式、
+  真正改变几何的有效对照、没有参考/全padding/非有限输入安全退化、128/256候选与批量输入、
+  绑定损失公式、无辅助GT干扰、梯度联合/截断、原BCE不重复、策略签名与CRS参数所有者。
+- 真实REFHead完成训练前向、反向、测试前向，覆盖单独v9、BCEM+检测Top-K、Grab、
+  BCEM+Grab+检测Top-K组合；检测损失始终读取原全部Decoder候选。
+- 直接执行加入v9之前Git源码，对BASE及v1–v8逐值比较参数初始化、RNG、训练损失、
+  反向梯度及推理输出，结果一致。不是仅将新代码的两个开关路径相互比较。
+- 真实CPU双进程Gloo DDP连续三步通过：只有一个进程有有效绑定监督，另一个进程包含
+  全padding文本/无refer样本；梯度有限，更新后评分器参数跨进程一致。
+- 全量回归运行394项，0 error、0 skip，存在11处**既有断言失败**：原CRS整数mask的7处检查；v7测试硬编码损失权重0.5，
+  与当前配置0.05不符的1处；AerialSense测试期望Grab开启/分割关闭而当前配置已不同的2处；
+  当前source75训练/验证图像集合相交的1处。使用修改前CRS实现及未改动的现有数据/配置，
+  复现了相同11处失败。本次不静默改CRS旧行为、用户模块开关或重新划分数据以让测试通过。
+- 以上为CPU单元/集成验证，不是正式GPU训练、CUDA显存/速度基准或性能提升证据。
+
 ## 第八版 v8：仅恢复候选外观输入（2026-12-01）
 
 **修改目的：** 在v7的参考—几何关系评分中恢复当前候选自身信息，使评分器能够判断

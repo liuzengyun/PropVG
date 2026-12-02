@@ -34,6 +34,7 @@ from .binding_residual_v5 import LocalBindingResidualScoring
 from .binding_residual_v6 import ProbabilityBindingResidualScoring
 from .binding_residual_v7 import ReferenceOnlyBindingResidualScoring
 from .binding_residual_v8 import CandidateBindingResidualScoring
+from .binding_residual_v9 import CounterfactualCRSScoring
 
 
 class GlobalCrossAttention(nn.Module):
@@ -331,7 +332,8 @@ class CRS(nn.Module):
         )
         return lan_feat_pooler
 
-    def forward(self, query_feat, lan_feat, lan_mask, return_logits=False):
+    def forward(self, query_feat, lan_feat, lan_mask, return_logits=False,
+                binding_offset=None, binding_diagnostics=None):
         text_pos_embed = self.position_embedding_1d(lan_feat).unsqueeze(0).repeat(lan_feat.shape[0], 1, 1).to(query_feat.device)
         # Word level Attention
         query_embed, proposal_word_attnmap = self.word_attn(
@@ -354,9 +356,16 @@ class CRS(nn.Module):
             F.cosine_similarity(query_embed[-1].unsqueeze(2), lan_feat.unsqueeze(1), dim=-1) / self.temperature
         )
         query_word_score, query_word_index = similarity_word.max(dim=-1, keepdim=True)
-        weight = (self.refer_linear(lan_feat_maxpooling).reshape(lan_feat_maxpooling.size(0), 1, 1)).sigmoid()
+        text_weight_logit = self.refer_linear(lan_feat_maxpooling).reshape(lan_feat_maxpooling.size(0), 1, 1)
+        # v9 only: relation binding changes CRS's INTERNAL sentence/word mix.
+        # No new CRS parameters or arithmetic changes on archived None paths.
+        weight = (text_weight_logit if binding_offset is None else text_weight_logit+binding_offset).sigmoid()
         refer_logit = query_sent_cons_score * weight + query_word_score * (1 - weight)
         refer_score = refer_logit.sigmoid()
+        if binding_diagnostics is not None:
+            binding_diagnostics.update(sentence_logit=query_sent_cons_score.detach().cpu(),
+                                       word_logit=query_word_score.detach().cpu(),
+                                       sentence_weight=weight.detach().cpu())
 
         if return_logits:
             return refer_score, proposal_word_attnmap, refer_logit
@@ -614,7 +623,8 @@ class REFHead(nn.Module):
                           "v5": LocalBindingResidualScoring,
                           "v6": ProbabilityBindingResidualScoring,
                           "v7": ReferenceOnlyBindingResidualScoring,
-                          "v8": CandidateBindingResidualScoring}.get(
+                          "v8": CandidateBindingResidualScoring,
+                          "v9": CounterfactualCRSScoring}.get(
                               options.get("version"), BindingInteractionResidualScoring)
                 self.birs = branch(hidden_channels=hidden_channels, **options)
 
@@ -626,6 +636,19 @@ class REFHead(nn.Module):
             return self.mrsm(query, text, text_mask, return_logits=True)
         score, attention = self.mrsm(query, text, text_mask)
         return score, attention, None
+
+    def _score_with_binding(self, queries, boxes, classes, text, text_mask, img_metas,
+                            decoder_queries, decoder_boxes, decoder_classes, source_indices):
+        """v9 owns the sole CRS invocation; legacy versions keep their order."""
+        if self._birs_active() and self.birs.version == "v9":
+            binding = self.birs(
+                queries, boxes, classes, text, text_mask, img_metas, self.mrsm,
+                reference_queries=self.refer_adapter(decoder_queries),
+                reference_boxes=decoder_boxes, reference_classes=decoder_classes,
+                source_indices=source_indices)
+            return binding['scores'], binding['attention'], binding['final_logits'], binding
+        scores, attention, logits = self._score_referring(queries, text, text_mask)
+        return scores, attention, logits, None
 
     def _select_grounding_queries(self, queries, boxes, classes, source_indices=None):
         """Cap post-Grab/pre-BCEM targets without changing DETR supervision.
@@ -823,8 +846,9 @@ class REFHead(nn.Module):
             decoder_boxes=outputs_coord[-1], decoder_classes=outputs_class[-1],
         )
         extra_dict.update(background_info)
-        refer_label, proposal_word_attnmap, refer_logits = self._score_referring(
-            refer_query_embed, lan_feat, lan_mask,
+        refer_label, proposal_word_attnmap, refer_logits, pre_binding = self._score_with_binding(
+            refer_query_embed, bound_boxes, selected_classes, lan_feat, lan_mask, img_metas,
+            inter_states[-1], outputs_coord[-1], outputs_class[-1], selected_indices,
         )
         extra_dict["attn_map_query"] = proposal_word_attnmap[0]
         refer_score = refer_label
@@ -888,7 +912,7 @@ class REFHead(nn.Module):
             "loss_filter": loss_filter,
         }
         ranking_priority = None
-        if self._birs_active():
+        if self._birs_active() and pre_binding is None:
             binding = self._binding_residual(
                 refer_query_embed, bound_boxes, selected_classes, lan_feat, lan_mask,
                 refer_label, refer_logits, img_metas, inter_states[-1], outputs_coord[-1],
@@ -914,6 +938,13 @@ class REFHead(nn.Module):
             if "diagnostics" in binding:
                 extra_dict["birs_samples"] = binding["diagnostics"]
 
+        if pre_binding is not None:
+            birs_losses, birs_metrics = self.birs.loss(pre_binding, targets["bbox"], img_metas, target_gt_refer)
+            loss_dict.update(birs_losses)
+            loss_dict.update({"metric_birs_"+key: value for key, value in birs_metrics.items()})
+            if "diagnostics" in pre_binding:
+                extra_dict["birs_samples"] = pre_binding["diagnostics"]
+
         pred_dict = {
             "pred_global_mask": pred_seg.detach() if pred_seg is not None else None,
             "pred_class_allobj": selected_classes.detach(),
@@ -921,6 +952,8 @@ class REFHead(nn.Module):
             "refer_label": refer_score.detach(),
             "att_map": att_map[-1].detach(),
         }
+        if pre_binding is not None:
+            pred_dict["refer_logits"] = refer_logits.detach()
         if ranking_priority is not None:
             pred_dict["ranking_priority"] = ranking_priority.detach()
         if ranking_priority is not None and self.birs.version in ("v3", "v4", "v5", "v6", "v7", "v8"):
@@ -1026,14 +1059,15 @@ class REFHead(nn.Module):
             decoder_boxes=outputs_coord[-1], decoder_classes=outputs_class[-1],
         )
         extra_dict.update(background_info)
-        refer_label, proposal_word_attnmap, refer_logits = self._score_referring(
-            refer_query_embed, lan_feat, lan_mask,
+        refer_label, proposal_word_attnmap, refer_logits, pre_binding = self._score_with_binding(
+            refer_query_embed, bound_boxes, selected_classes, lan_feat, lan_mask, img_metas,
+            inter_states[-1], outputs_coord[-1], outputs_class[-1], selected_indices,
         )
         extra_dict["attn_map_query"] = proposal_word_attnmap[0]
         refer_score = refer_label
 
         ranking_priority = None
-        if self._birs_active():
+        if self._birs_active() and pre_binding is None:
             binding = self._binding_residual(
                 refer_query_embed, bound_boxes, selected_classes, lan_feat, lan_mask,
                 refer_label, refer_logits, img_metas, inter_states[-1], outputs_coord[-1],
@@ -1047,6 +1081,9 @@ class REFHead(nn.Module):
             if "diagnostics" in binding:
                 extra_dict["birs_samples"] = binding["diagnostics"]
 
+        if pre_binding is not None and "diagnostics" in pre_binding:
+            extra_dict["birs_samples"] = pre_binding["diagnostics"]
+
         pred_dict = {
             "pred_global_mask": pred_seg.detach() if pred_seg is not None else None,
             "pred_class_allobj": selected_classes.detach(),
@@ -1054,6 +1091,8 @@ class REFHead(nn.Module):
             "refer_label": refer_score.detach(),
             "att_map": att_map[-1].detach(),
         }
+        if pre_binding is not None:
+            pred_dict["refer_logits"] = refer_logits.detach()
         if ranking_priority is not None:
             pred_dict["ranking_priority"] = ranking_priority.detach()
         if ranking_priority is not None and self.birs.version in ("v3", "v4", "v5", "v6", "v7", "v8"):

@@ -9,7 +9,8 @@ from propvg.datasets.aerialvg import AerialVG
 
 
 class TeacherAreaFilterTests(unittest.TestCase):
-    def make_dataset(self, boxes, enabled=None, cap=None, split="train", with_teacher=True, regions=None):
+    def make_dataset(self, boxes, enabled=None, cap=None, split="train", with_teacher=True, regions=None,
+                     allow_empty=None):
         temporary = tempfile.TemporaryDirectory(prefix="propvg_teacher_area_")
         self.addCleanup(temporary.cleanup)
         root = Path(temporary.name)
@@ -24,6 +25,8 @@ class TeacherAreaFilterTests(unittest.TestCase):
         annotation.write_text(json.dumps(record) + "\n", encoding="utf-8")
         teacher_path.write_text(json.dumps(teacher), encoding="utf-8")
         kwargs = {} if enabled is None else {"teacher_max10": enabled}
+        if allow_empty is not None:
+            kwargs["allow_empty_teacher"] = allow_empty
         dataset = AerialVG(str(root), str(annotation), [], which_set=split,
                           teacher_annsfile=str(teacher_path) if with_teacher else None,
                           teacher_max_boxes=cap, **kwargs)
@@ -78,6 +81,31 @@ class TeacherAreaFilterTests(unittest.TestCase):
     def test_switch_rejects_numeric_values(self):
         with self.assertRaisesRegex(ValueError, "teacher_max10"):
             self.make_dataset([[20, 0, 30, 10]], enabled=10)
+
+    def test_empty_predictions_remain_strict_by_default(self):
+        with self.assertRaisesRegex(ValueError, "No valid teacher boxes"):
+            self.make_dataset([])
+        with self.assertRaisesRegex(ValueError, "No valid teacher boxes"):
+            self.make_dataset([], allow_empty=False)
+
+    def test_empty_teacher_opt_in_keeps_original_referent(self):
+        for area_filter in (False, True):
+            dataset = self.make_dataset([], enabled=area_filter, allow_empty=True)
+            self.assertEqual(len(dataset), 1)
+            sample = dataset.samples[0]
+            self.assertEqual(sample["boxes"], [[0., 0., 10., 10.]])
+            self.assertEqual(sample["refer_target_index"], 0)
+            self.assertEqual(sample["teacher_boxes"], [])
+            self.assertEqual(sample["teacher_scores"], [])
+            self.assertEqual(dataset.teacher_area_filtered_boxes, 0)
+
+    def test_empty_opt_in_does_not_hide_invalid_nonempty_predictions(self):
+        with self.assertRaisesRegex(ValueError, "No valid teacher boxes"):
+            self.make_dataset([[20, 0, 20, 10]], allow_empty=True)
+
+    def test_empty_switch_requires_boolean(self):
+        with self.assertRaisesRegex(ValueError, "allow_empty_teacher"):
+            self.make_dataset([], allow_empty=1)
 
 
 if __name__ == "__main__":

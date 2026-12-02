@@ -16,7 +16,7 @@ class AerialVG(Dataset):
     def __init__(self, imgsfile, annsfile, pipeline, which_set="train", max_samples=None,
                  teacher_annsfile=None, teacher_dedup_iou=0.5,
                  teacher_nms_iou=0.5, teacher_max_boxes=None,
-                 teacher_max10=False, **kwargs):
+                 teacher_max10=False, allow_empty_teacher=False, **kwargs):
         if which_set not in ("train", "val", "test"):
             raise ValueError("AerialVG supports train, val, and test splits")
         if teacher_annsfile is not None and which_set != "train":
@@ -29,6 +29,8 @@ class AerialVG(Dataset):
             raise ValueError("teacher_max_boxes must be a non-negative integer or None")
         if not isinstance(teacher_max10, bool):
             raise ValueError("teacher_max10 must be True or False")
+        if not isinstance(allow_empty_teacher, bool):
+            raise ValueError("allow_empty_teacher must be True or False")
         self.teacher_max10 = teacher_max10
         self.teacher_area_filtered_boxes = 0
         self.teacher_area_filtered_samples = 0
@@ -115,14 +117,17 @@ class AerialVG(Dataset):
                             if tx2 > tx1 and ty2 > ty1:
                                 teacher_boxes.append([tx1, ty1, tx2, ty2])
                                 teacher_scores.append(float(prediction.get("score", 0.0)))
-                        if not teacher_boxes:
+                        # Confidence-thresholded teachers can legitimately
+                        # return no boxes. Opt in only for these records;
+                        # non-empty but invalid predictions must still fail.
+                        if not teacher_boxes and (predictions or not allow_empty_teacher):
                             raise ValueError(f"No valid teacher boxes for sample_id={sample_id}")
 
                         # The exact annotated referent is always the only
                         # target supervision for that object. Remove teacher
                         # predictions which overlap it, avoiding duplicate or
                         # conflicting DETR targets for the same instance.
-                        teacher_array = np.asarray(teacher_boxes, dtype=np.float64)
+                        teacher_array = np.asarray(teacher_boxes, dtype=np.float64).reshape(-1, 4)
                         refer_box = np.asarray(boxes[0], dtype=np.float64)
                         lt = np.maximum(teacher_array[:, :2], refer_box[:2])
                         rb = np.minimum(teacher_array[:, 2:], refer_box[2:])

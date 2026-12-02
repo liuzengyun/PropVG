@@ -5,7 +5,7 @@ from propvg.datasets.aerialvg import AerialVG  # noqa: F401
 from propvg.datasets.aerialvg_pipeline import LoadAerialVGAnnotations  # noqa: F401
 del AerialVG, LoadAerialVGAnnotations
 
-work_dir = "/media/vision/lzy/PropVG/work_dir/aerialvg/PropVG-bcem8+birs7"
+work_dir = "/media/vision/lzy/PropVG/work_dir/aerialvg/PropVG-birs9"
 
 #######################################################################################
 #######################################################################################
@@ -19,12 +19,13 @@ work_dir = "/media/vision/lzy/PropVG/work_dir/aerialvg/PropVG-bcem8+birs7"
 # v6：事实定位BCE + 反事实辅助 + 可学习概率融合；全部新增损失与CRS/前序隔离。
 # v7：v5评分器移除候选外观直接输入；新增同簇正负绑定排序，联合训练。
 # v8：仅恢复v7评分器的候选外观输入；候选+参考+几何，无乘积项，损失不变。
+# v9：CRS前绑定，自身缩放+CRS内部句子/词级融合；全候选原BCE+绑定排序。
 enable_birs = True
 # 两模块均仅编码单位方向(x,y)和log(1+短边归一化中心距离)。
 # 旧配置缺省为legacy；复测旧9维模型时将此项设为"legacy"。
 geometry_mode = "direction_distance"
-birs_version = "v8"  # "v1" / "v2" / "v3" / "v4" / "v5" / "v6" / "v7" / "v8"。
-birs_num_groups = 8  # v1/v3/v4/v5/v7/v8使用；不是只保留得分最高的一簇。
+birs_version = "v9"  # "v1" ... "v9"；开启v9时改为"v9"并设置enable_birs=True。
+birs_num_groups = 8  # v1/v3/v4/v5/v7/v8/v9使用；不是只保留得分最高的一簇。
 birs = dict(version=birs_version, geometry_mode=geometry_mode, target_topn=5,
             num_groups=birs_num_groups, kmeans_iters=6,  # 仅v1使用。
             reference_topk=64, duplicate_iou=0.8,
@@ -75,8 +76,20 @@ if birs_version in ("v7", "v8"):
                 model_dim=128, num_heads=4, chunk_size=8,
                 permutations=2, initial_strength=0.5, max_strength=200,
                 final_mix=0.5, detach_inputs=False, checkpoint_chunks=True,
-                binding_loss_weight=0.1,  # 0关闭新增损失；0.1/0.5/1可做消融。
+                binding_loss_weight=0.05,  # 0关闭新增损失；0.1/0.5/1可做消融。
                 negative_topk=8)
+
+if birs_version == "v9":
+    birs = dict(version="v9", geometry_mode=geometry_mode,
+                num_groups=birs_num_groups, kmeans_iters=6,
+                reference_topk=64, duplicate_iou=0.8, neighbour_topk=4,
+                reference_confidence_threshold=0.2,
+                model_dim=128, num_heads=4, chunk_size=8, permutations=2,
+                detach_inputs=False, checkpoint_chunks=True,
+                rescale_queries=True,  # (1+tanh(同簇中心化分差))*自身query，不注入参考向量。
+                calibrate_crs=True,  # 分差进入CRS内部句子/词级融合权重；gamma从0学习。
+                center_by_cluster=True,  # 同簇有效竞争者均值中心化，不除标准差。
+                binding_loss_weight=0.1, negative_topk=8)
 
 if birs_version == "v6":
     birs = dict(version="v6", geometry_mode=geometry_mode, num_groups=birs_num_groups, kmeans_iters=6,
@@ -104,14 +117,18 @@ if birs_version == "v6":
 
 # 背景信息嵌入的候选增强模
 # Candidate background enhancement before CRS; disable for the PropVG baseline.
-enable_bcem = True
-bcem_sampling_mode = "ray"
-bcem_num_rays = 8
-# True: 避让原检测器置信度Top64预测框；同方向同距离段就近重采样，无位置则丢弃。
-# False: 完全保留原采样，不读取额外检测框；此开关与定位分支detector_topk无关。
-bcem_avoid_foreground = True
-# Used only by sector mode; 8 reproduces the original direction order.
-bcem_num_sectors = 4
+enable_bcem = False
+bcem_dict = dict(context_dim=128, num_heads=4, num_sectors=4,
+                    avoid_foreground=True,  # True: 避让原检测器置信度Top64预测框；同方向同距离段就近重采样，无位置则丢弃。
+                    geometry_mode=geometry_mode,
+                    sampling_mode="ray", num_rays=8,
+                    radial_edges=(0.0, 0.10, 0.25, 0.50, 1.0),
+                    angular_samples=5, radial_samples=4,
+                    min_valid_points=2,
+                    context_strength=0.1, chunk_size=32,
+                    use_position=True, use_transitions=True, use_gru=True,
+                    use_text_attention=True, use_sparse_selection=True,
+                    learnable_gate=True, checkpoint_chunks=True)
 
 #######################################################################################
 #######################################################################################
@@ -229,17 +246,7 @@ model = dict(
               enable_detector_topk=enable_detector_topk, detector_topk=detector_topk,
               enable_birs=enable_birs, birs=birs,
               enable_bcem=enable_bcem,
-              bcem=dict(context_dim=128, num_heads=4, num_sectors=bcem_num_sectors,
-                        avoid_foreground=bcem_avoid_foreground,
-                        geometry_mode=geometry_mode,
-                        sampling_mode=bcem_sampling_mode, num_rays=bcem_num_rays,
-                        radial_edges=(0.0, 0.10, 0.25, 0.50, 1.0),
-                        angular_samples=5, radial_samples=4 if bcem_sampling_mode == "ray" else 2,
-                        min_valid_points=2 if bcem_sampling_mode == "ray" else 5,
-                        context_strength=0.1, chunk_size=32,
-                        use_position=True, use_transitions=True, use_gru=True,
-                        use_text_attention=True, use_sparse_selection=True,
-                        learnable_gate=True, checkpoint_chunks=True)),
+              bcem=bcem_dict),
     post_params={"score_weighted": False, "mask_threshold": 0.5, "score_threshold": 0.7,
                  "with_nms": False, "with_mask": False},
     process_visual=False,

@@ -15,10 +15,9 @@ dataset_type = "AerialVG"
 start_test = 22  # 1-based: test each epoch from 22, using the same GPUs as val; None/<=0 disables.
 max_token = 64
 
-# New source-stratified, scene-grouped 75/25 split (seed 6666).
-# Original ordered annotation/teacher files remain unchanged for old runs.
-# The held-out set is shared by val/test, as in the previous configuration.
-aerialsense_split_dir = "data/AerialSense/splits/scene_seed6666"
+# 新source75划分：3567条训练，1183条留出；val/test为同一份标注。
+# 不再引用已移除的scene_seed6666目录，也不将source75等同于旧场景划分。
+aerialsense_annotation_dir = "data/AerialSense/annotation"
 
 # Fix Python, NumPy, PyTorch, CUDA, and DataLoader random sources as far as the
 # current training runner supports.
@@ -30,13 +29,18 @@ deterministic = False
 use_auxiliary_gt = False
 
 # Teacher boxes are optional detection targets; refer GT is always original.
-teacher = False
-teacher_annsfile = "/media/vision/lzy/PropVG/data/AerialSense/splits/scene_seed6666/teacher_train.json"
-teacher_max_boxes = 4
+teacher = True
+teacher_annsfile = "data/AerialSense/teacher_aerialsense_source75_train_0p3.json"
+# 新JSON已按0.3置信度筛选，预测数随样本变化；不再截成固定2/4/5个框。
+# None保留去重/NMS/面积过滤后的全部伪框；0仅用原始refer GT。
+teacher_max_boxes = None
+# 4条训练样本没有teacher预测，保留这些样本，仅使用原始refer GT。
+# 旧配置缺省False，仍保留原来的严格检查。
+allow_empty_teacher = True
 # Filter teacher boxes whose clipped pixel area is >10x the original refer GT.
 # False restores previous teacher handling. Exactly 10x is not removed here.
 teacher_max10 = True
-teacher_dedup_iou = 0.001
+teacher_dedup_iou = 0.5
 teacher_nms_iou = 0.5
 if teacher and use_auxiliary_gt:
     raise ValueError("teacher and use_auxiliary_gt are mutually exclusive")
@@ -44,10 +48,48 @@ if teacher and use_auxiliary_gt:
 # False fine-tunes the complete BEiT-3 backbone; True freezes it.
 freeze_beit3 = False
 
-# Optional GrabVG components already implemented in the current model.
+# 默认实验：PropVG + teacher + 当前Grab实现；不叠加BCEM/BIRS。
 enable_grab = False
 # Do not allocate segmentation-only modules; shared 512-channel FPN is unchanged.
-enable_mask = False
+enable_mask = True
+
+# 独立可选模块沿用当前设计，关闭时不构建、不改变默认Grab流程。
+enable_detector_topk = False
+detector_topk = 64
+enable_bcem = False
+enable_birs = False
+geometry_mode = "direction_distance"
+bcem_dict = dict(
+    context_dim=128, num_heads=4, num_sectors=4,
+    avoid_foreground=True, geometry_mode=geometry_mode,
+    sampling_mode="ray", num_rays=8,
+    radial_edges=(0.0, 0.10, 0.25, 0.50, 1.0),
+    angular_samples=5, radial_samples=4, min_valid_points=2,
+    context_strength=0.1, chunk_size=32,
+    use_position=True, use_transitions=True, use_gru=True,
+    use_text_attention=True, use_sparse_selection=True,
+    learnable_gate=True, checkpoint_chunks=True,
+)
+# 默认关闭；需要BIRS实验时再单独开启。v8：候选+参考+几何，联合训练。
+birs_version = "v8"  # v9：先绑定再调用一次CRS；enable_birs=True时生效。
+birs = dict(
+    version=birs_version, geometry_mode=geometry_mode, num_groups=8, kmeans_iters=6,
+    beta_multiplier=1.0, seed_topk=3, min_targets=5, max_targets=32,
+    reference_topk=64, duplicate_iou=0.8, neighbour_topk=4,
+    reference_confidence_threshold=0.2, use_pair_product=False, allow_null=False,
+    model_dim=128, num_heads=4, chunk_size=8,
+    permutations=2, initial_strength=0.5, max_strength=200,
+    final_mix=0.5, detach_inputs=False, checkpoint_chunks=True,
+    binding_loss_weight=0.01, negative_topk=8,
+)
+if birs_version == "v9":
+    birs = dict(version="v9", geometry_mode=geometry_mode, num_groups=8, kmeans_iters=6,
+                reference_topk=64, duplicate_iou=0.8, neighbour_topk=4,
+                reference_confidence_threshold=0.2,
+                model_dim=128, num_heads=4, chunk_size=8, permutations=2,
+                detach_inputs=False, checkpoint_chunks=True,
+                rescale_queries=True, calibrate_crs=True, center_by_cluster=True,
+                binding_loss_weight=0.1, negative_topk=8)
 
 img_size = 586
 patch_size = 16
@@ -116,7 +158,7 @@ data = dict(
     train=dict(
         type=dataset_type,
         which_set="train",
-        annsfile=aerialsense_split_dir + "/annotation/vg_train_odvg.jsonl",
+        annsfile=aerialsense_annotation_dir + "/vg_train_odvg_source75.jsonl",
         imgsfile="data/AerialSense/images",
         pipeline=train_pipeline,
         teacher_annsfile=teacher_annsfile if teacher else None,
@@ -124,18 +166,19 @@ data = dict(
         teacher_nms_iou=teacher_nms_iou,
         teacher_max_boxes=teacher_max_boxes,
         teacher_max10=teacher_max10,
+        allow_empty_teacher=allow_empty_teacher,
     ),
     val=dict(
         type=dataset_type,
         which_set="val",
-        annsfile=aerialsense_split_dir + "/annotation/vg_val_odvg.jsonl",
+        annsfile=aerialsense_annotation_dir + "/vg_train_odvg_source75.jsonl",
         imgsfile="data/AerialSense/images",
         pipeline=val_pipeline,
     ),
     test=dict(
         type=dataset_type,
         which_set="test",
-        annsfile=aerialsense_split_dir + "/annotation/vg_test_odvg.jsonl",
+        annsfile=aerialsense_annotation_dir + "/vg_train_odvg_source75.jsonl",
         imgsfile="data/AerialSense/images",
         pipeline=val_pipeline,
     ),
@@ -176,6 +219,12 @@ model = dict(
         MTD=dict(K=250),
         enable_grab=enable_grab,
         enable_mask=enable_mask,
+        enable_detector_topk=enable_detector_topk,
+        detector_topk=detector_topk,
+        enable_bcem=enable_bcem,
+        bcem=bcem_dict,
+        enable_birs=enable_birs,
+        birs=birs,
     ),
     post_params=dict(
         score_weighted=False,
@@ -206,7 +255,7 @@ optimizer_config = dict(
 
 scheduler_config = dict(
     type="MultiStepLRWarmUp",
-    warmup_epochs=3,
+    warmup_epochs=2,
     decay_steps=[30, 38],
     decay_ratio=0.1,
     max_epoch=45,
