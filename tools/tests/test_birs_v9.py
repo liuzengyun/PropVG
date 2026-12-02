@@ -218,15 +218,66 @@ class BIRSV9Tests(unittest.TestCase):
         for name in ('aerialvg','aerialsense'):
             path=root/'configs'/name/('PropVG-'+name+'.py');source=path.read_text()
             defaults={};exec(compile(source,str(path),'exec'),defaults)
-            self.assertEqual(defaults['birs']['version'],'v8')
+            # User may currently select v9; explicitly select v8 for the
+            # compatibility assertion instead of assuming the live switch.
+            legacy={};exec(compile(re.sub(r'(?m)^birs_version = "[^"]+"','birs_version = "v8"',source),str(path),'exec'),legacy)
+            self.assertEqual(legacy['birs']['version'],'v8')
+            self.assertNotIn('bce_loss_weight',legacy['birs'])
             ns={};exec(compile(re.sub(r'(?m)^birs_version = "[^"]+"','birs_version = "v9"',source),str(path),'exec'),ns)
             options=ns['model']['head']['birs']
             self.assertEqual(options['version'],'v9')
             branch=CounterfactualCRSScoring(**options)
             self.assertFalse(branch.detach_inputs)
             self.assertTrue(branch.rescale_queries and branch.calibrate_crs)
+            self.assertEqual(options['bce_loss_weight'],1.0)
             for key in ('enable_birs','enable_bcem','enable_grab','teacher','work_dir','num_queries'):
                 if key in ns:self.assertEqual(ns[key],defaults[key])
+
+    def test_bce_weight_scales_only_v9_refer_loss_and_its_gradients(self):
+        options=test_birs.BIRSTests().head_options()
+        options.update(enable_birs=True,birs=dict(version='v9',model_dim=16,num_heads=4,
+                       reference_topk=8,num_groups=1,checkpoint_chunks=False))
+        head=build_head(options)
+        x=torch.randn(1,768,8,8)
+        metas=[dict(img_shape=(96,128),pad_shape=(128,128),refer_target_index=[0])]
+        targets=dict(mask=None,bbox=[torch.tensor([[40.,30.,64.,50.]])],img_metas=metas)
+        args=dict(cls_feat=torch.zeros(1,768),lan_feat=torch.randn(1,8,768),
+                  lan_mask=torch.tensor([[0,0,0,0,1,1,1,1]]),img=torch.zeros(1,3,128,128))
+        torch.manual_seed(501);reference,pred,_=head.forward_train(x,targets,**args)
+        original_grad=torch.autograd.grad(reference['loss_refer'],head.mrsm.refer_linear.weight)[0]
+        state=copy.deepcopy(head.state_dict())
+        for weight in (0.,.5,2.):
+            head.birs.bce_loss_weight=weight
+            torch.manual_seed(501);losses,other,_=head.forward_train(x,targets,**args)
+            torch.testing.assert_close(losses['loss_refer'],reference['loss_refer']*weight)
+            for key,value in reference.items():
+                if key!='loss_refer':torch.testing.assert_close(losses[key],value,rtol=0,atol=0)
+            gradient=torch.autograd.grad(losses['loss_refer'],head.mrsm.refer_linear.weight)[0]
+            torch.testing.assert_close(gradient,original_grad*weight,rtol=1e-5,atol=1e-7)
+            for key,value in pred.items():
+                if value is not None:torch.testing.assert_close(value,other[key],rtol=0,atol=0)
+            self.assertEqual(state.keys(),head.state_dict().keys())
+            for key,value in state.items():torch.testing.assert_close(value,head.state_dict()[key],rtol=0,atol=0)
+        # No new state/policy key: archived v9 weights still validate strictly.
+        wrapper=nn.Module();wrapper.head=nn.Module();wrapper.head.birs=self.branch()
+        saved=copy.deepcopy(wrapper.state_dict())
+        wrapper.head.birs=self.branch(bce_loss_weight=2.)
+        _validate_birs_checkpoint(wrapper,saved)
+
+    def test_legacy_version_ignores_v9_only_bce_attribute(self):
+        options=test_birs.BIRSTests().head_options()
+        options.update(enable_birs=True,birs=dict(version='v8',model_dim=16,num_heads=4,
+                       reference_topk=8,num_groups=2,checkpoint_chunks=False))
+        head=build_head(options)
+        x=torch.randn(1,768,8,8)
+        metas=[dict(img_shape=(96,128),pad_shape=(128,128),refer_target_index=[0])]
+        targets=dict(mask=None,bbox=[torch.tensor([[40.,30.,64.,50.]])],img_metas=metas)
+        args=dict(cls_feat=torch.zeros(1,768),lan_feat=torch.randn(1,8,768),
+                  lan_mask=torch.tensor([[0,0,0,0,1,1,1,1]]),img=torch.zeros(1,3,128,128))
+        torch.manual_seed(502);expected,_,_=head.forward_train(x,targets,**args)
+        head.birs.bce_loss_weight=0.
+        torch.manual_seed(502);actual,_,_=head.forward_train(x,targets,**args)
+        for key,value in expected.items():torch.testing.assert_close(value,actual[key],rtol=0,atol=0)
 
     def test_real_head_train_eval_keeps_baseline_initialization_and_single_crs(self):
         options=test_birs.BIRSTests().head_options();options.pop('birs',None);options['enable_birs']=False
@@ -382,6 +433,9 @@ class BIRSV9Tests(unittest.TestCase):
     def test_reject_invalid_options(self):
         for options in ({'version':'v8'},{'num_groups':True},{'chunk_size':0},
                         {'binding_loss_weight':-1},{'binding_loss_weight':float('nan')},
+                        {'bce_loss_weight':-1},{'bce_loss_weight':True},
+                        {'bce_loss_weight':float('nan')},{'bce_loss_weight':float('inf')},
+                        {'bce_loss_weight':'0.5'},
                         {'reference_confidence_threshold':1.1},{'calibrate_crs':1}):
             with self.subTest(options=options),self.assertRaises(ValueError):self.branch(**options)
 

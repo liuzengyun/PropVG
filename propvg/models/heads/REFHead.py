@@ -872,6 +872,10 @@ class REFHead(nn.Module):
         loss_refer = (
             F.binary_cross_entropy(refer_label.reshape(-1), target_gt_refer.reshape(-1)) * self.loss_weight["refer"]
         )
+        # Only v9's pre-CRS branch owns this optional training-only multiplier.
+        # Absent/default=1 leaves both old v9 and all legacy arithmetic intact.
+        if pre_binding is not None and self.birs.bce_loss_weight != 1.0:
+            loss_refer = loss_refer * self.birs.bce_loss_weight
 
         # ! seg loss
         loss_mask = seg_loss(pred_seg, target_mask, self.loss_weight["mask"]) if target_mask is not None else x.sum() * 0.0

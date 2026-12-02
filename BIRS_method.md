@@ -143,8 +143,20 @@ z_j=w_jz_j^{sent}+(1-w_j)z_j^{word},\qquad p_j=\sigma(z_j).
 只把最后一层置零，不能把整个支持网络都置零。第一步上游关系层梯度可能为0，最后一层先学习，
 后续梯度再进入关系编码器；这不是分阶段训练，也没有按`trained_steps`关闭推理。
 
-**原定位BCE不改权重、不复制一份。** `REFHead.forward_train`原`loss_refer`代码原样保留：
-对实际全部N个定位query计算概率BCE，乘原配置`loss_weight['refer']`，并非只计算有效关系候选。
+**原定位BCE默认不改权重、不复制一份。** 对实际全部N个定位query计算概率BCE，
+默认仍乘原配置`loss_weight['refer']`，并非只计算有效关系候选。
+v9配置新增训练专用乘数`bce_loss_weight=1.0`，只在v9分支生效：
+
+\[
+L_{refer}=\texttt{loss\_weight.refer}\times\texttt{birs.bce\_loss\_weight}
+\times\operatorname{BCE}(p,y).
+\]
+
+当前`loss_weight.refer=1`时，在**v9条件块内**将`bce_loss_weight`改为0.5/2.0，
+分别使定位BCE权重为0.5/2.0；设为0只关闭该损失，不等于冻结CRS参数。
+它不改变`binding_loss_weight`、检测损失或Grab过滤BCE。
+缺省或1.0保持此前行为；v1–v8不读取此参数。该值不写入模型state_dict或推理策略签名，
+已有v9权重仍能测试；实验续训若要保持原目标，应沿用保存配置中的权重。
 检测器的全部Q个框及各Decoder层仍按原检测损失训练，不因v9筛掉候选或降低权重。
 掩码/Grab过滤损失、teacher/辅助GT开关均保持原逻辑。
 

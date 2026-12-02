@@ -25,7 +25,7 @@ class CounterfactualCRSScoring(LocalBindingResidualScoring):
                  geometry_mode="direction_distance", detach_inputs=False,
                  checkpoint_chunks=True, rescale_queries=True,
                  calibrate_crs=True, center_by_cluster=True,
-                 binding_loss_weight=0.1, negative_topk=8):
+                 binding_loss_weight=0.1, negative_topk=8, bce_loss_weight=1.0):
         # Do not construct legacy post-CRS beta/fusion/shortlist parameters.
         nn.Module.__init__(self)
         if version != "v9":
@@ -43,6 +43,9 @@ class CounterfactualCRSScoring(LocalBindingResidualScoring):
         if (isinstance(binding_loss_weight, bool) or not math.isfinite(binding_loss_weight)
                 or binding_loss_weight < 0):
             raise ValueError("v9 binding_loss_weight must be finite and nonnegative")
+        if (isinstance(bce_loss_weight, bool) or not isinstance(bce_loss_weight, (int, float))
+                or not math.isfinite(bce_loss_weight) or bce_loss_weight < 0):
+            raise ValueError("v9 bce_loss_weight must be finite and nonnegative")
         for flag in (detach_inputs, checkpoint_chunks, rescale_queries, calibrate_crs, center_by_cluster):
             if not isinstance(flag, bool):
                 raise ValueError("v9 switches must be bool")
@@ -56,6 +59,8 @@ class CounterfactualCRSScoring(LocalBindingResidualScoring):
         self.rescale_queries, self.calibrate_crs = rescale_queries, calibrate_crs
         self.center_by_cluster = center_by_cluster
         self.binding_loss_weight, self.negative_topk = float(binding_loss_weight), negative_topk
+        # Training-only multiplier: no new checkpoint keys or inference policy.
+        self.bce_loss_weight = float(bce_loss_weight)
         self.geometry_mode, self.geometry_dim = geometry_mode, geometry_dimension(geometry_mode)
         self.capture_diagnostics = False
         self.allow_null, self.use_pair_product = False, False

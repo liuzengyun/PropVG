@@ -89,6 +89,7 @@ if birs_version == "v9":
                 rescale_queries=True,  # (1+tanh(同簇中心化分差))*自身query，不注入参考向量。
                 calibrate_crs=True,  # 分差进入CRS内部句子/词级融合权重；gamma从0学习。
                 center_by_cluster=True,  # 同簇有效竞争者均值中心化，不除标准差。
+                bce_loss_weight=1.0,  # 仅v9：最终定位BCE乘数，实际权重=loss_weight.refer×此值。
                 binding_loss_weight=0.1, negative_topk=8)
 
 if birs_version == "v6":
