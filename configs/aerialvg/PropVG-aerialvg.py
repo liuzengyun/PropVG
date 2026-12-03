@@ -20,12 +20,13 @@ work_dir = "/media/vision/lzy/PropVG/work_dir/aerialvg/PropVG-birs9"
 # v7：v5评分器移除候选外观直接输入；新增同簇正负绑定排序，联合训练。
 # v8：仅恢复v7评分器的候选外观输入；候选+参考+几何，无乘积项，损失不变。
 # v9：CRS前绑定，自身缩放+CRS内部句子/词级融合；全候选原BCE+绑定排序。
+# v10：真实关系汇聚特征残差注入，非负分差门控；其余检索/损失/CRS调节沿用v9。
 enable_birs = True
 # 两模块均仅编码单位方向(x,y)和log(1+短边归一化中心距离)。
 # 旧配置缺省为legacy；复测旧9维模型时将此项设为"legacy"。
 geometry_mode = "direction_distance"
-birs_version = "v9"  # "v1" ... "v9"；开启v9时改为"v9"并设置enable_birs=True。
-birs_num_groups = 8  # v1/v3/v4/v5/v7/v8/v9使用；不是只保留得分最高的一簇。
+birs_version = "v9"  # "v1" ... "v10"；选择版本并设置enable_birs=True。
+birs_num_groups = 8  # v1/v3/v4/v5/v7/v8/v9/v10使用；不是只保留得分最高的一簇。
 birs = dict(version=birs_version, geometry_mode=geometry_mode, target_topn=5,
             num_groups=birs_num_groups, kmeans_iters=6,  # 仅v1使用。
             reference_topk=64, duplicate_iou=0.8,
@@ -89,8 +90,19 @@ if birs_version == "v9":
                 rescale_queries=True,  # (1+tanh(同簇中心化分差))*自身query，不注入参考向量。
                 calibrate_crs=True,  # 分差进入CRS内部句子/词级融合权重；gamma从0学习。
                 center_by_cluster=True,  # 同簇有效竞争者均值中心化，不除标准差。
-                bce_loss_weight=1.0,  # 仅v9：最终定位BCE乘数，实际权重=loss_weight.refer×此值。
-                binding_loss_weight=0.1, negative_topk=8)
+                bce_loss_weight=1.5,  # 仅v9：最终定位BCE乘数，实际权重=loss_weight.refer×此值。
+                binding_loss_weight=0.01, negative_topk=8)
+
+if birs_version == "v10":
+    birs = dict(version="v10", geometry_mode=geometry_mode,
+                num_groups=birs_num_groups, kmeans_iters=6,
+                reference_topk=64, duplicate_iou=0.8, neighbour_topk=4,
+                reference_confidence_threshold=0.2,
+                model_dim=128, num_heads=4, chunk_size=8, permutations=2,
+                detach_inputs=False, checkpoint_chunks=True,
+                use_cf_gate=True,  # 非负sigmoid(同簇中心化分差)；False用固定0.5作门控消融。
+                calibrate_crs=True, center_by_cluster=True,  # 与v9一致，可单独消融。
+                bce_loss_weight=1.0, binding_loss_weight=0.1, negative_topk=8)
 
 if birs_version == "v6":
     birs = dict(version="v6", geometry_mode=geometry_mode, num_groups=birs_num_groups, kmeans_iters=6,
@@ -181,7 +193,7 @@ enable_mask = False
 # 可选：检测器仍输出/监督256个query，BCEM→CRS→BIRS仅处理检测置信度Top-K。
 # False（旧配置缺省同样为False）保留原行为；不改变num_queries或检测损失。
 # 若开启Grab，则在Grab保留的候选中取Top-K；BIRS参考池上限也限制到K。
-enable_detector_topk = False
+enable_detector_topk = True
 detector_topk = 64
 
 

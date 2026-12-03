@@ -71,7 +71,7 @@ bcem_dict = dict(
     learnable_gate=True, checkpoint_chunks=True,
 )
 # 默认关闭；需要BIRS实验时再单独开启。v8：候选+参考+几何，联合训练。
-birs_version = "v8"  # v9：先绑定再调用一次CRS；enable_birs=True时生效。
+birs_version = "v8"  # v9自身缩放；v10关系残差注入；enable_birs=True时生效。
 birs = dict(
     version=birs_version, geometry_mode=geometry_mode, num_groups=8, kmeans_iters=6,
     beta_multiplier=1.0, seed_topk=3, min_targets=5, max_targets=32,
@@ -91,6 +91,15 @@ if birs_version == "v9":
                 rescale_queries=True, calibrate_crs=True, center_by_cluster=True,
                 bce_loss_weight=1.0,  # 仅v9：最终定位BCE乘数，不影响绑定/检测/Grab过滤损失。
                 binding_loss_weight=0.1, negative_topk=8)
+
+if birs_version == "v10":
+    birs = dict(version="v10", geometry_mode=geometry_mode, num_groups=8, kmeans_iters=6,
+                reference_topk=64, duplicate_iou=0.8, neighbour_topk=4,
+                reference_confidence_threshold=0.2,
+                model_dim=128, num_heads=4, chunk_size=8, permutations=2,
+                detach_inputs=False, checkpoint_chunks=True,
+                use_cf_gate=True, calibrate_crs=True, center_by_cluster=True,
+                bce_loss_weight=1.0, binding_loss_weight=0.1, negative_topk=8)
 
 img_size = 586
 patch_size = 16

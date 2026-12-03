@@ -35,6 +35,7 @@ from .binding_residual_v6 import ProbabilityBindingResidualScoring
 from .binding_residual_v7 import ReferenceOnlyBindingResidualScoring
 from .binding_residual_v8 import CandidateBindingResidualScoring
 from .binding_residual_v9 import CounterfactualCRSScoring
+from .binding_residual_v10 import RelationalResidualCRSScoring
 
 
 class GlobalCrossAttention(nn.Module):
@@ -624,7 +625,8 @@ class REFHead(nn.Module):
                           "v6": ProbabilityBindingResidualScoring,
                           "v7": ReferenceOnlyBindingResidualScoring,
                           "v8": CandidateBindingResidualScoring,
-                          "v9": CounterfactualCRSScoring}.get(
+                          "v9": CounterfactualCRSScoring,
+                          "v10": RelationalResidualCRSScoring}.get(
                               options.get("version"), BindingInteractionResidualScoring)
                 self.birs = branch(hidden_channels=hidden_channels, **options)
 
@@ -639,8 +641,8 @@ class REFHead(nn.Module):
 
     def _score_with_binding(self, queries, boxes, classes, text, text_mask, img_metas,
                             decoder_queries, decoder_boxes, decoder_classes, source_indices):
-        """v9 owns the sole CRS invocation; legacy versions keep their order."""
-        if self._birs_active() and self.birs.version == "v9":
+        """v9/v10 own the sole CRS invocation; legacy versions keep their order."""
+        if self._birs_active() and self.birs.version in ("v9", "v10"):
             binding = self.birs(
                 queries, boxes, classes, text, text_mask, img_metas, self.mrsm,
                 reference_queries=self.refer_adapter(decoder_queries),
@@ -872,7 +874,7 @@ class REFHead(nn.Module):
         loss_refer = (
             F.binary_cross_entropy(refer_label.reshape(-1), target_gt_refer.reshape(-1)) * self.loss_weight["refer"]
         )
-        # Only v9's pre-CRS branch owns this optional training-only multiplier.
+        # Only v9/v10's pre-CRS branch owns this training-only multiplier.
         # Absent/default=1 leaves both old v9 and all legacy arithmetic intact.
         if pre_binding is not None and self.birs.bce_loss_weight != 1.0:
             loss_refer = loss_refer * self.birs.bce_loss_weight

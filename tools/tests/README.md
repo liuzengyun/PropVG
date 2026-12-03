@@ -51,6 +51,17 @@ v9检查包含直接执行加入v9之前Git源码的BASE/v1–v8对照，逐值�
 如果当前HEAD已包含v9，该历史源码检查会明确跳过；应切换比较来源到加入v9之前的commit后复验，
 不能将跳过解读为历史版本对照通过。其他v9数学、组合路径和训练/测试检查仍照常执行。
 
+## BIRS v10验证
+
+```bash
+PYTHONPATH=.:tools:tools/tests python -m unittest test_birs_v10 -v
+GLOO_SOCKET_IFNAME=lo PYTHONPATH=.:tools:tools/tests python tools/tests/test_birs_v10.py --ddp-smoke
+```
+
+验证关系内容残差、非负门控、零初始化与BCE独立启动、参考/几何对照退化、梯度、损失权重和组合路径。
+另直接执行加入v10之前的Git源码，对BASE及v1–v9比较初始化、损失、梯度及推理；
+如果HEAD已经包含v10，该历史对照会明确跳过，需要用加入v10之前的commit另行比较。
+
 ## 迁移前的已知检查结果
 
 2026-11-30，迁移前全量运行351项测试，原有`test_crs_text_pooler.py`报告7处失败
