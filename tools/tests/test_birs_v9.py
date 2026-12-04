@@ -229,7 +229,9 @@ class BIRSV9Tests(unittest.TestCase):
             branch=CounterfactualCRSScoring(**options)
             self.assertFalse(branch.detach_inputs)
             self.assertTrue(branch.rescale_queries and branch.calibrate_crs)
-            self.assertEqual(options['bce_loss_weight'],1.0)
+            # The live experimental config may intentionally change this
+            # weight; validate wiring, not the user's selected hyperparameter.
+            self.assertEqual(branch.bce_loss_weight, options.get('bce_loss_weight',1.0))
             for key in ('enable_birs','enable_bcem','enable_grab','teacher','work_dir','num_queries'):
                 if key in ns:self.assertEqual(ns[key],defaults[key])
 
@@ -281,6 +283,9 @@ class BIRSV9Tests(unittest.TestCase):
 
     def test_real_head_train_eval_keeps_baseline_initialization_and_single_crs(self):
         options=test_birs.BIRSTests().head_options();options.pop('birs',None);options['enable_birs']=False
+        # This test compares full, original query ordering. Do not inherit
+        # the active experiment's confidence sorting/cap from head_options().
+        options.pop('enable_detector_topk',None);options['detector_topk']=0
         torch.manual_seed(100);baseline=build_head(options);rng=torch.get_rng_state()
         options.update(enable_birs=True,birs=dict(version='v9',model_dim=16,num_heads=4,
                                                 reference_topk=8,num_groups=2,checkpoint_chunks=True))

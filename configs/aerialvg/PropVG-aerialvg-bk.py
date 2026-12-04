@@ -165,10 +165,9 @@ enable_grab=False
 enable_mask = False
 
 # 可选：检测器仍输出/监督256个query，BCEM→CRS→BIRS仅处理检测置信度Top-K。
-# False（旧配置缺省同样为False）保留原行为；不改变num_queries或检测损失。
+# 0保留原行为；64/128等正整数指定上限，不改变num_queries或检测损失。
 # 若开启Grab，则在Grab保留的候选中取Top-K；BIRS参考池上限也限制到K。
-enable_detector_topk = False
-detector_topk = 64
+detector_topk = 0  # 0不筛选；64/128等正整数为检测后定位候选上限。
 
 
 
@@ -230,7 +229,7 @@ model = dict(
               loss_weight={"mask": {"dice": 1.0, "bce": 1.0, "nt": 0.2, "neg": 0},
                            "bbox": 0.1, "allbbox": 0.1, "refer": 1.0}, MTD={"K": 250},
               enable_grab=enable_grab, enable_mask=enable_mask,
-              enable_detector_topk=enable_detector_topk, detector_topk=detector_topk,
+              detector_topk=detector_topk,
               enable_birs=enable_birs, birs=birs,
               enable_bcem=enable_bcem,
               bcem=bcem_dict),

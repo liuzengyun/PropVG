@@ -30,7 +30,7 @@ use_auxiliary_gt = False
 
 # Teacher boxes are optional detection targets; refer GT is always original.
 teacher = True
-teacher_annsfile = "data/AerialSense/teacher_aerialsense_source75_train_0p3.json"
+teacher_annsfile = "data/AerialSense/teacher_aerialsense_class_only_image_source75_train_0p3.json"
 # 新JSON已按0.3置信度筛选，预测数随样本变化；不再截成固定2/4/5个框。
 # None保留去重/NMS/面积过滤后的全部伪框；0仅用原始refer GT。
 teacher_max_boxes = None
@@ -49,14 +49,13 @@ if teacher and use_auxiliary_gt:
 freeze_beit3 = False
 
 # 默认实验：PropVG + teacher + 当前Grab实现；不叠加BCEM/BIRS。
-enable_grab = False
+enable_grab = True
 # Do not allocate segmentation-only modules; shared 512-channel FPN is unchanged.
-enable_mask = True
+enable_mask = False
 
 # 独立可选模块沿用当前设计，关闭时不构建、不改变默认Grab流程。
-enable_detector_topk = False
-detector_topk = 64
-enable_bcem = False
+detector_topk = 64  # 0不筛选；64/128等正整数为检测后定位候选上限。
+enable_bcem = True
 enable_birs = False
 geometry_mode = "direction_distance"
 bcem_dict = dict(
@@ -71,7 +70,7 @@ bcem_dict = dict(
     learnable_gate=True, checkpoint_chunks=True,
 )
 # 默认关闭；需要BIRS实验时再单独开启。v8：候选+参考+几何，联合训练。
-birs_version = "v8"  # v9自身缩放；v10关系残差注入；enable_birs=True时生效。
+birs_version = "v9"  # v9自身缩放；v10关系残差注入；enable_birs=True时生效。
 birs = dict(
     version=birs_version, geometry_mode=geometry_mode, num_groups=8, kmeans_iters=6,
     beta_multiplier=1.0, seed_topk=3, min_targets=5, max_targets=32,
@@ -90,7 +89,7 @@ if birs_version == "v9":
                 detach_inputs=False, checkpoint_chunks=True,
                 rescale_queries=True, calibrate_crs=True, center_by_cluster=True,
                 bce_loss_weight=1.0,  # 仅v9：最终定位BCE乘数，不影响绑定/检测/Grab过滤损失。
-                binding_loss_weight=0.1, negative_topk=8)
+                binding_loss_weight=0.01, negative_topk=8)
 
 if birs_version == "v10":
     birs = dict(version="v10", geometry_mode=geometry_mode, num_groups=8, kmeans_iters=6,
@@ -101,7 +100,7 @@ if birs_version == "v10":
                 use_cf_gate=True, calibrate_crs=True, center_by_cluster=True,
                 bce_loss_weight=1.0, binding_loss_weight=0.1, negative_topk=8)
 
-img_size = 586
+img_size = 1200
 patch_size = 16
 img_norm_cfg = dict(
     mean=[123.675, 116.28, 103.53],
@@ -181,14 +180,14 @@ data = dict(
     val=dict(
         type=dataset_type,
         which_set="val",
-        annsfile=aerialsense_annotation_dir + "/vg_train_odvg_source75.jsonl",
+        annsfile=aerialsense_annotation_dir + "/vg_val_odvg_source75.jsonl",
         imgsfile="data/AerialSense/images",
         pipeline=val_pipeline,
     ),
     test=dict(
         type=dataset_type,
         which_set="test",
-        annsfile=aerialsense_annotation_dir + "/vg_train_odvg_source75.jsonl",
+        annsfile=aerialsense_annotation_dir + "/vg_val_odvg_source75.jsonl",
         imgsfile="data/AerialSense/images",
         pipeline=val_pipeline,
     ),
@@ -223,13 +222,12 @@ model = dict(
         loss_weight=dict(
             mask=dict(dice=1.0, bce=1.0, nt=0.2, neg=0),
             bbox=0.1,
-            allbbox=0.025,
+            allbbox=0.1,
             refer=1.0,
         ),
         MTD=dict(K=250),
         enable_grab=enable_grab,
         enable_mask=enable_mask,
-        enable_detector_topk=enable_detector_topk,
         detector_topk=detector_topk,
         enable_bcem=enable_bcem,
         bcem=bcem_dict,

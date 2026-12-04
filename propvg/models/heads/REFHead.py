@@ -474,8 +474,8 @@ class REFHead(nn.Module):
         relation_refinement=None,
         enable_birs=False,
         birs=None,
-        enable_detector_topk=False,
-        detector_topk=64,
+        enable_detector_topk=None,  # Legacy configs only; new configs use detector_topk.
+        detector_topk=None,  # None/0: no cap; positive integer: detector-confidence Top-K.
     ):
         super(REFHead, self).__init__()
         self.enable_grab = enable_grab
@@ -485,10 +485,19 @@ class REFHead(nn.Module):
             raise ValueError("CRV has been removed; set enable_crv=False")
         if enable_correctness:
             raise ValueError("Top-1 correctness head has been removed; set enable_correctness=False")
-        self.enable_detector_topk = bool(enable_detector_topk)
-        if isinstance(detector_topk, bool) or int(detector_topk) != detector_topk or detector_topk < 1:
-            raise ValueError("head.detector_topk must be a positive integer")
-        self.detector_topk = int(detector_topk)
+        # Preserve archived enable=False/True configurations (including True
+        # without an explicit K, whose historical default was 64). No model
+        # parameters or RNG draws are introduced by this config migration.
+        if enable_detector_topk is not None and not isinstance(enable_detector_topk, bool):
+            raise ValueError("legacy head.enable_detector_topk must be bool")
+        if detector_topk is None:
+            detector_topk = 64 if enable_detector_topk else 0
+        if isinstance(detector_topk, bool) or not isinstance(detector_topk, int) or detector_topk < 0:
+            raise ValueError("head.detector_topk must be a nonnegative integer (0 disables selection)")
+        if enable_detector_topk is True and detector_topk == 0:
+            raise ValueError("legacy enable_detector_topk=True requires detector_topk > 0")
+        self.detector_topk = 0 if enable_detector_topk is False else detector_topk
+        self.enable_detector_topk = self.detector_topk > 0
         if enable_relation_refinement:
             raise ValueError("Two-stage relation refinement has been removed; set enable_relation_refinement=False")
         if enable_relation_scoring:

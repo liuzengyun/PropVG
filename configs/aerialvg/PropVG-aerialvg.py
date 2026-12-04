@@ -86,7 +86,7 @@ if birs_version == "v9":
                 reference_topk=64, duplicate_iou=0.8, neighbour_topk=4,
                 reference_confidence_threshold=0.2,
                 model_dim=128, num_heads=4, chunk_size=8, permutations=2,
-                detach_inputs=False, checkpoint_chunks=True,
+                detach_inputs=False, checkpoint_chunks=False,
                 rescale_queries=True,  # (1+tanh(同簇中心化分差))*自身query，不注入参考向量。
                 calibrate_crs=True,  # 分差进入CRS内部句子/词级融合权重；gamma从0学习。
                 center_by_cluster=True,  # 同簇有效竞争者均值中心化，不除标准差。
@@ -141,7 +141,7 @@ bcem_dict = dict(context_dim=128, num_heads=4, num_sectors=4,
                     context_strength=0.1, chunk_size=32,
                     use_position=True, use_transitions=True, use_gru=True,
                     use_text_attention=True, use_sparse_selection=True,
-                    learnable_gate=True, checkpoint_chunks=True)
+                    learnable_gate=True, checkpoint_chunks=False)
 
 #######################################################################################
 #######################################################################################
@@ -191,9 +191,8 @@ enable_grab=False
 enable_mask = False
 
 # 可选：检测器仍输出/监督256个query，BCEM→CRS→BIRS仅处理检测置信度Top-K。
-# False（旧配置缺省同样为False）保留原行为；不改变num_queries或检测损失。
+# 0不筛选；64/128等正整数指定上限，不改变num_queries或检测损失。
 # 若开启Grab，则在Grab保留的候选中取Top-K；BIRS参考池上限也限制到K。
-enable_detector_topk = True
 detector_topk = 64
 
 
@@ -256,7 +255,7 @@ model = dict(
               loss_weight={"mask": {"dice": 1.0, "bce": 1.0, "nt": 0.2, "neg": 0},
                            "bbox": 0.1, "allbbox": 0.1, "refer": 1.0}, MTD={"K": 250},
               enable_grab=enable_grab, enable_mask=enable_mask,
-              enable_detector_topk=enable_detector_topk, detector_topk=detector_topk,
+              detector_topk=detector_topk,
               enable_birs=enable_birs, birs=birs,
               enable_bcem=enable_bcem,
               bcem=bcem_dict),

@@ -1469,14 +1469,16 @@ correctness、可选管线和原两阶段关系模块；其中保留直接加载
 
 ## 公共可选开关：检测 Top-K 后再做 BCEM / CRS / BIRS
 
-更新日期：2026-11-20。主配置新增：
+更新日期：2026-12-04。主配置只使用一个数值参数：
 
 ```python
-enable_detector_topk = False  # True启用；False或旧配置缺省保持原流程。
-detector_topk = 64
+detector_topk = 64  # 0：不筛选；64/128等正整数：检测后定位候选上限。
 ```
 
-开关独立于 `enable_birs` 和 `birs_version`。`num_queries=256` 不变，不是把检测器改成64个query。
+数值独立于 `enable_birs` 和 `birs_version`。`num_queries=256` 不变，不是把检测器改成64个query。
+`detector_topk=0`或新配置缺省时不执行筛选；正整数K保留至多K个现有候选，数量不足不补齐。
+新配置不再填写`enable_detector_topk`。历史配置的bool字段仅为兼容保留：显式False仍关闭，
+显式True仍使用原K（历史缺省64），因此旧模型可继续使用原配置训练和测试。
 开启时的数据流：
 
 ```text
@@ -1492,7 +1494,7 @@ detector_topk = 64
 如果开启Grab，是在它保留的候选中按检测置信度取Top-K，不恢复已被Grab删掉的query；不开Grab时即原256个中的检测Top-K。
 
 BIRS的参考仍从原pre-BCEM检测池取，保留原query ID；其前景参考池上限自动取
-`min(birs.reference_topk, detector_topk)`，再执行原去重/v5近邻筛选。因此默认K=64时，
+`min(birs.reference_topk, detector_topk)`，再执行原去重/v5近邻筛选。因此K=64时，
 BCEM/CRS目标数最多64、BIRS目标来自这64个，BIRS参考也最多为原检测Top-64，不能理解为只保留CRS Top-64。
 参考投影依旧能读取原解码器，但关系评分不会把第65名之后的框当参考。
 
