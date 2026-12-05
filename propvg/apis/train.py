@@ -45,6 +45,28 @@ def format_birs_log_fields(history):
     return "".join(fields)
 
 
+def collect_training_metrics(metrics, distributed=False):
+    """Reduce detached log scalars together, preserving each dtype/device.
+
+    All ranks must supply the same ordered keys, as with the previous scalar
+    collectives. Losses used for backward and BIRS's own reductions are untouched.
+    Normally every metric is float32 on one GPU: one collective and one D2H
+    transfer rather than one of each per field. Mixed dtypes are not rounded.
+    """
+    groups = {}
+    for name, value in metrics.items():
+        if value.numel() != 1:
+            raise ValueError("Training log metrics must be scalar: " + name)
+        groups.setdefault((value.device, value.dtype), []).append((name, value.detach().reshape(())))
+    result = {}
+    for entries in groups.values():
+        packed = torch.stack([value for _, value in entries])
+        if distributed:
+            packed = reduce_mean(packed)
+        result.update(zip((name for name, _ in entries), packed.cpu().tolist()))
+    return {name: result[name] for name in metrics}
+
+
 def set_random_seed(seed, deterministic=False, strict=False):
     """Args:
     seed (int): Seed to be used.
@@ -119,11 +141,14 @@ def train_model(epoch, cfg, model, optimizer, loader):
 
         losses, predictions = model(**inputs, epoch=epoch, rescale=False)
 
-        loss_det = losses.pop("loss_det", torch.tensor([0.0], device=device))
-        loss_mask = losses.pop("loss_mask", torch.tensor([0.0], device=device))
-        loss_label_nt = losses.pop("loss_label_nt", torch.tensor([0.0], device=device))
-        loss_refer = losses.pop("loss_refer", torch.tensor([0.0], device=device))
-        loss_filter = losses.pop("loss_filter", torch.tensor([0.0], device=device))
+        # One shared, immutable fallback instead of five eagerly allocated
+        # CUDA tensors on every iteration, even when all losses are present.
+        zero_loss = torch.zeros(1, device=device)
+        loss_det = losses.pop("loss_det", zero_loss)
+        loss_mask = losses.pop("loss_mask", zero_loss)
+        loss_label_nt = losses.pop("loss_label_nt", zero_loss)
+        loss_refer = losses.pop("loss_refer", zero_loss)
+        loss_filter = losses.pop("loss_filter", zero_loss)
         loss = loss_det + loss_mask + loss_label_nt + loss_refer + loss_filter
         birs_values = {}
         if any(key.startswith("loss_birs_") for key in losses):
@@ -160,21 +185,16 @@ def train_model(epoch, cfg, model, optimizer, loader):
             if supervised:
                 base_model.head.birs.mark_optimizer_step()
 
-        if cfg.distributed:
-            loss_det = reduce_mean(loss_det)
-            loss_mask = reduce_mean(loss_mask)
-            loss_label_nt = reduce_mean(loss_label_nt)
-            loss_refer = reduce_mean(loss_refer)
-            loss_filter = reduce_mean(loss_filter)
-        loss_det_list.append(loss_det.item())
-        loss_mask_list.append(loss_mask.item())
-        loss_label_nt_list.append(loss_label_nt.item())
-        loss_refer_list.append(loss_refer.item())
-        loss_filter_list.append(loss_filter.item())
-        for key, value in birs_values.items():
-            if cfg.distributed:
-                value = reduce_mean(value)
-            auxiliary_history.setdefault(key, []).append(value.item())
+        logged = collect_training_metrics(dict(
+            loss_det=loss_det, loss_mask=loss_mask, loss_label_nt=loss_label_nt,
+            loss_refer=loss_refer, loss_filter=loss_filter, **birs_values), cfg.distributed)
+        loss_det_list.append(logged["loss_det"])
+        loss_mask_list.append(logged["loss_mask"])
+        loss_label_nt_list.append(logged["loss_label_nt"])
+        loss_refer_list.append(logged["loss_refer"])
+        loss_filter_list.append(logged["loss_filter"])
+        for key in birs_values:
+            auxiliary_history.setdefault(key, []).append(logged[key])
 
         iteration_times.append(time.time() - end)
         data_times.append(data_time)

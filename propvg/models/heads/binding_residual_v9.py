@@ -106,6 +106,39 @@ class CounterfactualCRSScoring(LocalBindingResidualScoring):
     def changed_control(geometry, control, legal):
         return (((geometry-control).abs().amax(-1) > 1e-6) & legal).any(-1) & (legal.sum(-1) >= 2)
 
+    def _score_interventions(self, target, reference, geometry, text, padding,
+                             sentence, legal, source, reader=None):
+        """Batch independent factual/control scenes, keeping reference axes apart.
+
+        Geometry MLP is pointwise and dropout-free, so encoding commutes with
+        the existing permutations. Encode once without detaching gradients.
+        [B,C,V,H,D] -> [B,C*V,H,D] only merges the independent candidate axis;
+        attention/sparsemax still operate within each scene's H references.
+        """
+        encoded = self.geometry_projection(geometry)
+        versions, changes = [encoded], []
+        for number in range(self.permutations):
+            perm = self.permutation_indices(legal, source, number)
+            control = geometry.gather(2, perm[..., None].expand_as(geometry))
+            changes.append(self.changed_control(geometry, control, legal))
+            versions.append(encoded.gather(2, perm[..., None].expand_as(encoded)))
+        b, count, refs, dim = encoded.shape
+        variants = len(versions)
+        expanded_target = target[:, :, None].expand(-1, -1, variants, -1).reshape(b, count*variants, dim)
+        expanded_ref = reference[:, :, None].expand(-1, -1, variants, -1, -1).reshape(b, count*variants, refs, dim)
+        expanded_legal = legal[:, :, None].expand(-1, -1, variants, -1).reshape(b, count*variants, refs)
+        positions = torch.stack(versions, 2).reshape(b, count*variants, refs, dim)
+        inputs = (expanded_target, expanded_ref, positions, text, padding, sentence, expanded_legal)
+        reader = self._score_local if reader is None else reader
+        if self.training and self.checkpoint_chunks:
+            support, attention, extra = checkpoint(reader, *inputs, use_reentrant=False)
+        else:
+            support, attention, extra = reader(*inputs)
+        support = support.reshape(b, count, variants)
+        attention = attention.reshape(b, count, variants, *attention.shape[2:])
+        extra = extra.reshape(b, count, variants, *extra.shape[2:])
+        return support, attention, extra, torch.stack(changes, -1)
+
     def forward(self, queries, boxes, classes, text, text_mask, img_metas, crs,
                 reference_queries=None, reference_boxes=None, reference_classes=None, source_indices=None):
         if reference_queries is None or reference_boxes is None or reference_classes is None:
@@ -148,23 +181,10 @@ class CounterfactualCRSScoring(LocalBindingResidualScoring):
                 2, ids[..., None].expand(-1, -1, -1, dim))
             geo = self.encode_geometry(xyxy[:, start:stop], ref_boxes, aspect).gather(
                 2, ids[..., None].expand(-1, -1, -1, self.geometry_dim))
-            scores, changes = [], []
-            for number in range(self.permutations+1):
-                positions = geo
-                if number:
-                    perm = self.permutation_indices(keep, source[:, start:stop], number-1)
-                    positions = geo.gather(2, perm[..., None].expand_as(geo))
-                    changes.append(self.changed_control(geo, positions, keep))
-                inputs = (target[:, start:stop], ref, self.geometry_projection(positions), t, padding, sentence, keep)
-                if self.training and self.checkpoint_chunks:
-                    score, attention, _ = checkpoint(self._score_local, *inputs, use_reentrant=False)
-                else:
-                    score, attention, _ = self._score_local(*inputs)
-                scores.append(score)
-                if number == 0:
-                    attentions.append(attention)
-            factual.append(scores[0]); controls.append(torch.stack(scores[1:], -1))
-            changed.append(torch.stack(changes, -1))
+            scores, attention, _, changes = self._score_interventions(
+                target[:, start:stop], ref, geo, t, padding, sentence, keep, source[:, start:stop])
+            factual.append(scores[..., 0]); controls.append(scores[..., 1:])
+            attentions.append(attention[:, :, 0]); changed.append(changes)
             local_indices.append(indices[:, None].expand(-1, stop-start, -1).gather(2, ids).masked_fill(~keep, -1))
             local_valid.append(keep)
         actual, counter, control_valid = torch.cat(factual, 1), torch.cat(controls, 1), torch.cat(changed, 1)

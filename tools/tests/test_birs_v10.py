@@ -115,14 +115,14 @@ class BIRSV10Tests(unittest.TestCase):
 
     def test_only_factual_pool_is_injected_not_counterfactual_pool(self):
         m=self.learned(use_cf_gate=False,calibrate_crs=False,num_groups=1)
-        calls=[]
         real=m._read_local
         def alter_control(*args):
             score,attention,pool=real(*args)
-            calls.append(pool)
-            # The loop is factual, control 1, control 2 for each chunk.
-            if (len(calls)-1)%(m.permutations+1):pool=pool+1000
-            return score,attention,pool
+            # Each candidate now batches [factual, control1, control2].
+            # Perturb ONLY control pools, not the independent factual slice.
+            changed=pool.reshape(pool.shape[0],-1,m.permutations+1,pool.shape[-1]).clone()
+            changed[:,:,1:]+=1000
+            return score,attention,changed.reshape_as(pool)
         crs=CRS(16).eval();args=test_birs.BIRSTests().inputs()
         expected=self.forward(m,args,crs)
         with patch.object(m,'_read_local',side_effect=alter_control):actual=self.forward(m,args,crs)

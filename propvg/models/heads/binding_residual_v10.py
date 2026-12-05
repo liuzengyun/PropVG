@@ -8,7 +8,6 @@ import json
 
 import torch
 from torch import nn
-from torch.utils.checkpoint import checkpoint
 
 from .binding_residual_v9 import CounterfactualCRSScoring
 
@@ -105,23 +104,11 @@ class RelationalResidualCRSScoring(CounterfactualCRSScoring):
                 2, ids[..., None].expand(-1, -1, -1, dim))
             geo = self.encode_geometry(xyxy[:, start:stop], ref_boxes, aspect).gather(
                 2, ids[..., None].expand(-1, -1, -1, self.geometry_dim))
-            scores, changes = [], []
-            for number in range(self.permutations+1):
-                positions = geo
-                if number:
-                    perm = self.permutation_indices(keep, source[:, start:stop], number-1)
-                    positions = geo.gather(2, perm[..., None].expand_as(geo))
-                    changes.append(self.changed_control(geo, positions, keep))
-                inputs = (target[:, start:stop], ref, self.geometry_projection(positions), t, padding, sentence, keep)
-                if self.training and self.checkpoint_chunks:
-                    score, attention, pooled = checkpoint(self._read_local, *inputs, use_reentrant=False)
-                else:
-                    score, attention, pooled = self._read_local(*inputs)
-                scores.append(score)
-                if number == 0:
-                    pools.append(pooled); attentions.append(attention)
-            factual.append(scores[0]); controls.append(torch.stack(scores[1:], -1))
-            changed.append(torch.stack(changes, -1))
+            scores, attention, pooled, changes = self._score_interventions(
+                target[:, start:stop], ref, geo, t, padding, sentence, keep,
+                source[:, start:stop], reader=self._read_local)
+            factual.append(scores[..., 0]); controls.append(scores[..., 1:])
+            pools.append(pooled[:, :, 0]); attentions.append(attention[:, :, 0]); changed.append(changes)
             local_indices.append(indices[:, None].expand(-1, stop-start, -1).gather(2, ids).masked_fill(~keep, -1))
             local_valid.append(keep)
         actual, counter, control_valid = torch.cat(factual, 1), torch.cat(controls, 1), torch.cat(changed, 1)

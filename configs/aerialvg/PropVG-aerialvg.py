@@ -5,7 +5,7 @@ from propvg.datasets.aerialvg import AerialVG  # noqa: F401
 from propvg.datasets.aerialvg_pipeline import LoadAerialVGAnnotations  # noqa: F401
 del AerialVG, LoadAerialVGAnnotations
 
-work_dir = "/media/vision/lzy/PropVG/work_dir/aerialvg/PropVG-birs9"
+work_dir = "/media/vision/lzy/PropVG/work_dir/aerialvg/PropVG-bcem8"
 
 #######################################################################################
 #######################################################################################
@@ -21,7 +21,7 @@ work_dir = "/media/vision/lzy/PropVG/work_dir/aerialvg/PropVG-birs9"
 # v8：仅恢复v7评分器的候选外观输入；候选+参考+几何，无乘积项，损失不变。
 # v9：CRS前绑定，自身缩放+CRS内部句子/词级融合；全候选原BCE+绑定排序。
 # v10：真实关系汇聚特征残差注入，非负分差门控；其余检索/损失/CRS调节沿用v9。
-enable_birs = True
+enable_birs = False
 # 两模块均仅编码单位方向(x,y)和log(1+短边归一化中心距离)。
 # 旧配置缺省为legacy；复测旧9维模型时将此项设为"legacy"。
 geometry_mode = "direction_distance"
@@ -85,7 +85,7 @@ if birs_version == "v9":
                 num_groups=birs_num_groups, kmeans_iters=6,
                 reference_topk=64, duplicate_iou=0.8, neighbour_topk=4,
                 reference_confidence_threshold=0.2,
-                model_dim=128, num_heads=4, chunk_size=8, permutations=2,
+                model_dim=128, num_heads=4, chunk_size=32, permutations=2,
                 detach_inputs=False, checkpoint_chunks=False,
                 rescale_queries=True,  # (1+tanh(同簇中心化分差))*自身query，不注入参考向量。
                 calibrate_crs=True,  # 分差进入CRS内部句子/词级融合权重；gamma从0学习。
@@ -130,9 +130,9 @@ if birs_version == "v6":
 
 # 背景信息嵌入的候选增强模
 # Candidate background enhancement before CRS; disable for the PropVG baseline.
-enable_bcem = False
+enable_bcem = True
 bcem_dict = dict(context_dim=128, num_heads=4, num_sectors=4,
-                    avoid_foreground=True,  # True: 避让原检测器置信度Top64预测框；同方向同距离段就近重采样，无位置则丢弃。
+                    avoid_foreground=False,  # True: 避让原检测器置信度Top64预测框；同方向同距离段就近重采样，无位置则丢弃。
                     geometry_mode=geometry_mode,
                     sampling_mode="ray", num_rays=8,
                     radial_edges=(0.0, 0.10, 0.25, 0.50, 1.0),
@@ -193,7 +193,7 @@ enable_mask = False
 # 可选：检测器仍输出/监督256个query，BCEM→CRS→BIRS仅处理检测置信度Top-K。
 # 0不筛选；64/128等正整数指定上限，不改变num_queries或检测损失。
 # 若开启Grab，则在Grab保留的候选中取Top-K；BIRS参考池上限也限制到K。
-detector_topk = 64
+detector_topk = 0
 
 
 
@@ -276,9 +276,9 @@ swanlab = dict(mode="online", project="propvg", init_timeout=30, finish_wait=1, 
 start_save_checkpoint = 0
 # Keep the last 10 epoch snapshots, plus top1_best.pth and latest.pth.
 save_interval = 1
-max_keep_ckpts = 18
+max_keep_ckpts = 20
 # finetune_from = "PropVG-grefcoco.pth"
 base_birs_resume_from = None  # BASE完整epoch_20.pth：恢复优化器/LR，从第21轮继续；只新增BIRS。
 # birs_restart_resume_from = "/media/vision/lzy/PropVG/work_dir/aerialvg/PropVG-birs6/20261127_152555+val_top1=61.54+val_top5=80.11+val_miou=53.85+test_top1=61.74+test_top5=80.22+test_miou=53.93/epoch_20.pth"  # 旧BIRS trained_steps=0时：恢复前序训练状态、重建当前v6；BCEM等配置须与源实验一致。
 # resume_from = '/media/vision/lzy/PropVG/work_dir/aerialvg/PropVG-bcem8-void-bkg/20261130_151119/epoch_11.pth'
-start_test = 27  # 1-based: test each epoch from 27, using the same GPUs as val; None/<=0 disables.
+start_test = 20  # 1-based: test each epoch from 27, using the same GPUs as val; None/<=0 disables.

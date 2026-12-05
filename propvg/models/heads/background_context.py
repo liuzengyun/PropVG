@@ -159,13 +159,27 @@ class BackgroundContextEnhancement(nn.Module):
     def _image_sizes(img_metas, visual):
         if img_metas is None or len(img_metas) != visual.shape[0]:
             raise ValueError("BCEM needs img_shape/pad_shape for every image")
-        valid = visual.new_tensor([meta["img_shape"][:2] for meta in img_metas], dtype=torch.float32)
-        padded = visual.new_tensor([meta["pad_shape"][:2] for meta in img_metas], dtype=torch.float32)
+        # Metadata starts on CPU. Validate there instead of synchronizing CUDA
+        # for each Python boolean, then transfer both sizes together once.
+        sizes = torch.tensor([[meta["img_shape"][:2], meta["pad_shape"][:2]]
+                              for meta in img_metas], dtype=torch.float32)
+        valid, padded = sizes.unbind(1)
         if not torch.isfinite(valid).all() or not torch.isfinite(padded).all():
             raise ValueError("BCEM image sizes must be finite")
         if (valid <= 0).any() or (padded < valid).any():
             raise ValueError("BCEM image sizes must be positive and fit inside pad_shape")
-        return valid, padded
+        return sizes.to(device=visual.device).unbind(1)
+
+    def _sampling_context(self, image_sizes, pad_sizes):
+        """Forward-local derived constants; never cached across batches/loads."""
+        rays = (self.sector_rays[:, 0] if self.sampling_mode == "ray" else self.sector_rays).float()
+        absolute = rays.abs()
+        return dict(image_xy=image_sizes.flip(-1),
+                    pad_xy=pad_sizes.flip(-1) if pad_sizes is not None else None,
+                    short=image_sizes.min(-1).values,
+                    rays=rays, ray_denominator=absolute.clamp(min=1e-7),
+                    ray_active=absolute > 1e-7, widths=self.radial_edges.diff().float(),
+                    fractions=self.radial_fractions.float())
 
     @staticmethod
     def _feature_mask(visual, image_sizes, pad_sizes):
@@ -176,26 +190,30 @@ class BackgroundContextEnhancement(nn.Module):
         xx = torch.arange(w, device=visual.device)[None, None, :]
         return (yy >= valid_h[:, None, None]) | (xx >= valid_w[:, None, None])
 
-    def _sampling_geometry(self, boxes, image_sizes, pad_sizes=None, feature_shape=None):
+    def _sampling_geometry(self, boxes, image_sizes, pad_sizes=None, feature_shape=None,
+                           sampling_context=None):
+        context = (self._sampling_context(image_sizes, pad_sizes)
+                   if sampling_context is None else sampling_context)
         if self.sampling_mode == "ray":
-            return self._ray_sampling_geometry(boxes, image_sizes, pad_sizes, feature_shape)
+            return self._ray_sampling_geometry(boxes, image_sizes, pad_sizes, feature_shape, context)
         boxes = boxes.detach().float()
-        image_xy = image_sizes.flip(-1)[:, None]
+        image_xy = context['image_xy'][:, None]
         centers = boxes[..., :2] * image_xy
         sizes = boxes[..., 2:].clamp(min=0) * image_xy
         bounds = torch.cat((centers - sizes / 2, centers + sizes / 2), -1)
-        rays = self.sector_rays.float()
-        exit_distance = ((sizes / 2)[:, :, None, None] / rays.abs().clamp(min=1e-7)[None, None]).min(-1).values
+        rays = context['rays']
+        denominator = context['ray_denominator']
+        exit_distance = ((sizes / 2)[:, :, None, None] / denominator[None, None]).min(-1).values
         axis_distance = torch.where(rays[None, None] > 0,
                                     image_xy[:, :, None, None] - centers[:, :, None, None],
                                     centers[:, :, None, None])
         image_exit = torch.where(
-            rays.abs()[None, None] > 1e-7,
-            axis_distance / rays.abs().clamp(min=1e-7)[None, None],
+            context['ray_active'][None, None],
+            axis_distance / denominator[None, None],
             torch.full_like(axis_distance, float("inf"))).min(-1).values
         span = (image_exit - exit_distance).clamp(min=0)
-        widths = self.radial_edges.diff().float()
-        distance = exit_distance[..., None, None] + span[..., None, None] * self.radial_fractions.float()
+        widths = context['widths']
+        distance = exit_distance[..., None, None] + span[..., None, None] * context['fractions']
         points = centers[:, :, None, None, None, None] + distance[..., None] * rays[None, None, :, :, None, None]
         # r dr dtheta: retain both ray length and each region's fractional width.
         region_width = span[..., None, None] * widths[:, None]
@@ -207,7 +225,7 @@ class BackgroundContextEnhancement(nn.Module):
         region_width = region_width.expand_as(distance).permute(0, 1, 2, 4, 3, 5).reshape(shape)
         return points, area_weights, centers, sizes, bounds, region_width
 
-    def _ray_sampling_geometry(self, boxes, image_sizes, pad_sizes, feature_shape):
+    def _ray_sampling_geometry(self, boxes, image_sizes, pad_sizes, feature_shape, sampling_context=None):
         """Four on-ray midpoint samples per stage.
 
         Explicit positive offsets preserve archived four-point neighborhood runs.
@@ -215,20 +233,23 @@ class BackgroundContextEnhancement(nn.Module):
         """
         if self.ray_lateral_offset > 0 and (pad_sizes is None or feature_shape is None):
             raise ValueError("ray geometry requires pad_sizes and the sampled feature_shape")
+        context = (self._sampling_context(image_sizes, pad_sizes)
+                   if sampling_context is None else sampling_context)
         boxes = boxes.detach().float()
-        image_xy = image_sizes.flip(-1)[:, None]
+        image_xy = context['image_xy'][:, None]
         centers = boxes[..., :2] * image_xy
         sizes = boxes[..., 2:].clamp(min=0) * image_xy
         bounds = torch.cat((centers - sizes / 2, centers + sizes / 2), -1)
-        rays = self.sector_rays[:, 0].float()
-        exit_distance = ((sizes / 2)[:, :, None] / rays.abs().clamp(min=1e-7)[None, None]).min(-1).values
+        rays = context['rays']
+        denominator = context['ray_denominator']
+        exit_distance = ((sizes / 2)[:, :, None] / denominator[None, None]).min(-1).values
         axis_distance = torch.where(rays[None, None] > 0,
                                     image_xy[:, :, None] - centers[:, :, None], centers[:, :, None])
-        image_exit = torch.where(rays.abs()[None, None] > 1e-7,
-                                 axis_distance / rays.abs().clamp(min=1e-7)[None, None],
+        image_exit = torch.where(context['ray_active'][None, None],
+                                 axis_distance / denominator[None, None],
                                  torch.full_like(axis_distance, float("inf"))).min(-1).values
         span = (image_exit - exit_distance).clamp(min=0)
-        distance = exit_distance[..., None, None] + span[..., None, None] * self.radial_fractions.float()
+        distance = exit_distance[..., None, None] + span[..., None, None] * context['fractions']
         axial = centers[:, :, None, None, None] + distance[..., None] * rays[None, None, :, None, None]
         b, n = boxes.shape[:2]
         shape = (b, n, self.num_directions, self.num_regions, 4)
@@ -245,7 +266,7 @@ class BackgroundContextEnhancement(nn.Module):
                        * signs[None, None, None, None, None, :, None])
             points = (axial.unsqueeze(-2) + lateral).reshape(*shape, 2)
         weights = (span > 0)[..., None, None].expand(shape).float()
-        region_width = (span[..., None] * self.radial_edges.diff().float())[..., None].expand(shape)
+        region_width = (span[..., None] * context['widths'])[..., None].expand(shape)
         return points, weights, centers, sizes, bounds, region_width
 
     @staticmethod
@@ -350,11 +371,13 @@ class BackgroundContextEnhancement(nn.Module):
         return final, (~blocked | feasible).reshape(shape), blocked.reshape(shape)
 
     def _sample_sectors(self, visual, boxes, image_sizes, pad_sizes, visual_mask,
-                        foreground_boxes=None, foreground_valid=None):
+                        foreground_boxes=None, foreground_valid=None, sampling_context=None):
+        context = (self._sampling_context(image_sizes, pad_sizes)
+                   if sampling_context is None else sampling_context)
         points, area_weights, centers, sizes, bounds, region_width = self._sampling_geometry(
-            boxes, image_sizes, pad_sizes, visual.shape[-2:])
+            boxes, image_sizes, pad_sizes, visual.shape[-2:], context)
         b, n = boxes.shape[:2]
-        image_xy = image_sizes.flip(-1)
+        image_xy = context['image_xy']
         relocation_valid = blocked = None
         if self.avoid_foreground:
             if foreground_boxes is None or foreground_valid is None:
@@ -370,11 +393,13 @@ class BackgroundContextEnhancement(nn.Module):
         inside_image = ((points >= 0) & (points < image_xy[:, None, None, None, None])).all(-1)
         inside_box = ((points >= bounds[:, :, None, None, None, :2]) &
                       (points <= bounds[:, :, None, None, None, 2:])).all(-1)
-        grid = 2 * points / pad_sizes.flip(-1)[:, None, None, None, None] - 1
+        grid = 2 * points / context['pad_xy'][:, None, None, None, None] - 1
         grid = grid.reshape(b, n * self.num_nodes * self.num_points, 1, 2)
         # float32 sampling also supports CPU autocast; cast pooled features back.
-        sampled = F.grid_sample(visual.float(), grid, mode="bilinear", padding_mode="zeros", align_corners=False)
-        support = F.grid_sample((~visual_mask[:, None]).float(), grid,
+        visual_float = context['visual_float'] if 'visual_float' in context else visual.float()
+        support_map = context['support_map'] if 'support_map' in context else (~visual_mask[:, None]).float()
+        sampled = F.grid_sample(visual_float, grid, mode="bilinear", padding_mode="zeros", align_corners=False)
+        support = F.grid_sample(support_map, grid,
                                 mode="bilinear", padding_mode="zeros", align_corners=False)
         sampled = sampled.squeeze(-1).transpose(1, 2).reshape(b, n, self.num_sectors, self.num_regions, self.num_points, self.context_dim)
         support = support.reshape(b, n, self.num_sectors, self.num_regions, self.num_points)
@@ -387,7 +412,9 @@ class BackgroundContextEnhancement(nn.Module):
             # Count it only once; prefer unchanged anchors to relocated anchors.
             tolerance = image_xy.amax(-1)[:,None,None,None,None,None]*torch.finfo(torch.float32).eps*32
             same = (points[..., :, None, :]-points[..., None, :, :]).norm(dim=-1) <= tolerance
-            priority = blocked.long()*self.num_points+torch.arange(self.num_points, device=points.device)
+            point_order = (context['point_order'] if 'point_order' in context
+                           else torch.arange(self.num_points, device=points.device))
+            priority = blocked.long()*self.num_points+point_order
             earlier = priority[..., None, :] < priority[..., :, None]
             duplicate = (same & earlier & point_valid[..., None, :]).any(-1)
             point_valid &= ~duplicate
@@ -398,7 +425,7 @@ class BackgroundContextEnhancement(nn.Module):
         pooled = (sampled.masked_fill(~point_valid[..., None], 0) * weights[..., None]).sum(-2)
         features = self.visual_norm(pooled.to(visual.dtype)).masked_fill(~valid[..., None], 0)
         centroid = (points * weights[..., None]).sum(-2)
-        short = image_sizes.min(-1).values[:, None, None, None, None]
+        short = context['short'][:, None, None, None, None]
         relative = (centroid - centers[:, :, None, None]) / short
         if self.geometry_mode == "direction_distance":
             position = direction_distance(relative)
@@ -511,9 +538,9 @@ class BackgroundContextEnhancement(nn.Module):
         return context, selected[..., :-1], dense[..., :-1], token_sector, selected[..., -1:], dense[..., -1:], token_null
 
     def _forward_chunk(self, visual, boxes, text_queries, text_valid, image_sizes, pad_sizes, visual_mask,
-                       foreground_boxes=None, foreground_valid=None):
+                       foreground_boxes=None, foreground_valid=None, sampling_context=None):
         features, position, valid, coverage = self._sample_sectors(
-            visual, boxes, image_sizes, pad_sizes, visual_mask, foreground_boxes, foreground_valid)
+            visual, boxes, image_sizes, pad_sizes, visual_mask, foreground_boxes, foreground_valid, sampling_context)
         evidence, evidence_valid, transition_valid = self._encode_evidence(features, position, valid)
         return (*self._read_evidence(evidence, evidence_valid, text_queries, text_valid), valid, transition_valid, coverage)
 
@@ -550,6 +577,10 @@ class BackgroundContextEnhancement(nn.Module):
         visual_mask = visual_mask.bool()
         projected = self.visual_projection(visual.masked_fill(visual_mask[:, None], 0))
         projected = projected.masked_fill(visual_mask[:, None], 0)
+        sampling_context = self._sampling_context(image_sizes, pad_sizes)
+        sampling_context.update(visual_float=projected.float(), support_map=(~visual_mask[:, None]).float())
+        if self.avoid_foreground:
+            sampling_context['point_order'] = torch.arange(self.num_points, device=visual.device)
         text_valid = (torch.ones(text.shape[:2], dtype=torch.bool, device=text.device)
                       if text_mask is None else ~text_mask.bool())
         clean_text = text.masked_fill(~text_valid[..., None], 0)
@@ -558,9 +589,7 @@ class BackgroundContextEnhancement(nn.Module):
         chunks = []
         for start in range(0, n, self.chunk_size):
             args = (projected, boxes[:, start:start + self.chunk_size].detach(), text_queries,
-                    text_valid, image_sizes, pad_sizes, visual_mask)
-            if self.avoid_foreground:
-                args += (bank, bank_valid)
+                    text_valid, image_sizes, pad_sizes, visual_mask, bank, bank_valid, sampling_context)
             if self.checkpoint_chunks and self.training and torch.is_grad_enabled():
                 chunks.append(checkpoint(self._forward_chunk, *args, use_reentrant=False))
             else:
