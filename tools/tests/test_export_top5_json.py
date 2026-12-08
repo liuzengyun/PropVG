@@ -39,6 +39,18 @@ class ExportTop5Tests(unittest.TestCase):
         self.assertEqual(set(row),{'sample_id','filename','caption','width','height','visualization','predictions'})
         self.assertEqual(set(row['predictions'][0]),{'rank','query_index','score','bbox_cxcywh_normalized','bbox_xyxy'})
 
+    def test_grab_original_ids_preserve_local_box_and_score_alignment(self):
+        row,_=original_record(0,*self.inputs(),raw_query_indices=torch.tensor([37,199,128]))
+        self.assertEqual([p['query_index'] for p in row['predictions']],[128,37])
+        self.assertEqual(row['predictions'][0]['bbox_xyxy'],[0.,0.,7.5,40.])
+        self.assertEqual(row['predictions'][1]['bbox_xyxy'],[7.5,10.,22.5,30.])
+
+    def test_grab_invalid_original_ids_rejected(self):
+        for ids in (torch.tensor([0,1]),torch.tensor([1,1,2]),
+                    torch.tensor([0,-1,2]),torch.tensor([0.,1.,2.])):
+            with self.assertRaises(ValueError):
+                original_record(0,*self.inputs(),raw_query_indices=ids)
+
     def test_refuse_score_box_misalignment_or_changed_ranking(self):
         annotation,meta,prediction,boxes,scores=self.inputs()
         prediction['scores']=prediction['scores'].flip(0)

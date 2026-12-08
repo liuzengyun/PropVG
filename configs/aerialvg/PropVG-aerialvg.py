@@ -5,7 +5,7 @@ from propvg.datasets.aerialvg import AerialVG  # noqa: F401
 from propvg.datasets.aerialvg_pipeline import LoadAerialVGAnnotations  # noqa: F401
 del AerialVG, LoadAerialVGAnnotations
 
-work_dir = "/media/vision/lzy/PropVG/work_dir/aerialvg/PropVG-bcem8"
+work_dir = "/media/vision/lzy/PropVG/work_dir/aerialvg/PropVG-Grab"
 
 #######################################################################################
 #######################################################################################
@@ -90,7 +90,7 @@ if birs_version == "v9":
                 rescale_queries=True,  # (1+tanh(同簇中心化分差))*自身query，不注入参考向量。
                 calibrate_crs=True,  # 分差进入CRS内部句子/词级融合权重；gamma从0学习。
                 center_by_cluster=True,  # 同簇有效竞争者均值中心化，不除标准差。
-                bce_loss_weight=1.5,  # 仅v9：最终定位BCE乘数，实际权重=loss_weight.refer×此值。
+                bce_loss_weight=1.1,  # 仅v9：最终定位BCE乘数，实际权重=loss_weight.refer×此值。
                 binding_loss_weight=0.01, negative_topk=8)
 
 if birs_version == "v10":
@@ -130,7 +130,7 @@ if birs_version == "v6":
 
 # 背景信息嵌入的候选增强模
 # Candidate background enhancement before CRS; disable for the PropVG baseline.
-enable_bcem = True
+enable_bcem = False
 bcem_dict = dict(context_dim=128, num_heads=4, num_sectors=4,
                     avoid_foreground=False,  # True: 避让原检测器置信度Top64预测框；同方向同距离段就近重采样，无位置则丢弃。
                     geometry_mode=geometry_mode,
@@ -186,7 +186,7 @@ if teacher and use_auxiliary_gt:
 # True: freeze the complete BEiT-3 vision-language backbone.
 freeze_beit3 = False
 
-enable_grab=False
+enable_grab=True
 # Do not allocate segmentation-only modules; shared 512-channel FPN is unchanged.
 enable_mask = False
 

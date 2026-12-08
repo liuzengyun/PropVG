@@ -1,4 +1,4 @@
-"""Strict archived BASE or BIRS-v5 inference, exporting the AerialVG JSON schema.
+"""Strict archived BASE/Grab/BIRS-v5/v9 inference using the AerialVG JSON schema.
 
 No training/model changes. GT is removed before inference. Query IDs survive
 post-clip degenerate-box filtering; both coordinate representations are audited.
@@ -18,7 +18,7 @@ warnings.filterwarnings("ignore")
 
 
 def original_record(sample_id, annotation, meta, prediction, raw_boxes, raw_scores, topk=5,
-                    output_mask=None, raw_ranking=None):
+                    output_mask=None, raw_ranking=None, raw_query_indices=None):
     """Match the historical postprocessor and preserve original query slots."""
     import numpy as np
     import torch
@@ -37,6 +37,13 @@ def original_record(sample_id, annotation, meta, prediction, raw_boxes, raw_scor
             raise ValueError('Output mask/query count mismatch')
         valid &= output_mask
     source = valid.nonzero(as_tuple=True)[0]
+    query_ids = torch.arange(len(boxes))
+    if raw_query_indices is not None:
+        query_ids = raw_query_indices.detach().reshape(-1).cpu()
+        if (query_ids.dtype not in (torch.int32, torch.int64)
+                or query_ids.shape != valid.shape or (query_ids < 0).any()
+                or query_ids.unique().numel() != query_ids.numel()):
+            raise ValueError('Invalid original decoder query IDs')
     predicted_boxes = prediction['boxes'].detach().float().cpu()
     predicted_scores = prediction['scores'].detach().float().reshape(-1).cpu()
     torch.testing.assert_close(predicted_boxes, pixel[valid], atol=1e-4, rtol=1e-6)
@@ -66,8 +73,9 @@ def original_record(sample_id, annotation, meta, prediction, raw_boxes, raw_scor
     candidates = []
     max_error = 0.
     for rank, filtered_index in enumerate(order.tolist(), 1):
-        query = int(source[filtered_index])
-        normalized = boxes[query].tolist()
+        slot = int(source[filtered_index])
+        query = int(query_ids[slot])
+        normalized = boxes[slot].tolist()
         cx, cy, bw, bh = normalized
         expected = np.clip(np.asarray([cx-bw/2, cy-bh/2, cx+bw/2, cy+bh/2])
                            *[original_width, original_height, original_width, original_height],
@@ -124,8 +132,7 @@ def main():
     if len(configs) != 1:
         raise RuntimeError('Expected one archived configuration')
     cfg = Config.fromfile(str(configs[0]))
-    for key in ('enable_grab',
-                'enable_crv','enable_correctness','enable_relation_scoring','enable_relation_refinement'):
+    for key in ('enable_crv','enable_correctness','enable_relation_scoring','enable_relation_refinement'):
         if cfg.model.head.get(key, False):
             raise ValueError('This original-query exporter requires '+key+'=False')
     legacy_topk = cfg.model.head.get('enable_detector_topk', None)
@@ -135,8 +142,10 @@ def main():
     if legacy_topk is not False and cap > 0:
         raise ValueError('This original-query exporter requires detector_topk=0')
     birs_enabled = cfg.model.head.get('enable_birs', False)
-    if birs_enabled and cfg.model.head.get('birs', {}).get('version') != 'v5':
-        raise ValueError('Only archived BIRS v5 is audited by this exporter')
+    grab_enabled = cfg.model.head.get('enable_grab', False)
+    birs_version = cfg.model.head.get('birs', {}).get('version') if birs_enabled else None
+    if birs_enabled and birs_version not in ('v5', 'v9'):
+        raise ValueError('Only archived BIRS v5/v9 is audited by this exporter')
     if cfg.model.post_params.get('with_nms', False):
         raise ValueError('Do not change the experiment NMS policy for export')
     torch.set_num_threads(2)
@@ -164,11 +173,16 @@ def main():
                     physical_gpu=os.environ.get('CUDA_VISIBLE_DEVICES'), split=args.split,
                     annotation_file=str(annotation_path), batch_size=args.batch_size,
                     coordinate_system='bbox_xyxy: original image pixels; normalized cxcywh: original decoder box before clipping',
-                    score=('Archived final BIRS fused referring probability' if birs_enabled else
+                    score=('Archived BIRS-v9-conditioned CRS referring probability' if birs_version == 'v9' else
+                           'Archived final BIRS fused referring probability' if birs_enabled else
                            'Original CRS sigmoid referring score')+'; not detector foreground confidence',
-                    ranking=('Archived candidate_output_mask and stable ranking_priority order' if birs_enabled else
+                    ranking=('Archived stable final CRS logit order' if birs_version == 'v9' else
+                             'Archived candidate_output_mask and stable ranking_priority order' if birs_version == 'v5' else
                              'Archived CPU torch.argsort on postprocessed CRS probabilities')+'; no added NMS/deduplication',
-                    enable_birs=bool(birs_enabled), enable_bcem=bool(cfg.model.head.get('enable_bcem',False)),
+                    enable_birs=bool(birs_enabled), birs_version=birs_version,
+                    enable_grab=bool(grab_enabled),
+                    query_indices='Original detection decoder query IDs, including after Grab selection',
+                    enable_bcem=bool(cfg.model.head.get('enable_bcem',False)),
                     visualization='null: JSON-only export, no image files generated', ground_truth_passed_to_model=False)
     del checkpoint, state
     gc.collect()
@@ -176,14 +190,31 @@ def main():
     loader = torch.utils.data.DataLoader(dataset, batch_size=args.batch_size, shuffle=False, num_workers=args.workers,
         collate_fn=partial(collate, samples_per_gpu=args.batch_size), pin_memory=False)
     capture = {}
+    grab_handle = None
+    if grab_enabled:
+        def capture_grab(module, inputs, result):
+            capture['query_indices'] = result[3].detach().cpu()
+            capture['grab_boxes'] = result[1].detach().float().cpu()
+            if (capture['query_indices'] >= cfg.model.head.num_queries).any():
+                raise ValueError('Grab source ID exceeds original decoder query count')
+        grab_handle = model.head.grab_binding.register_forward_hook(capture_grab)
     original = model.head.forward_test
     def head_forward(*a,**kw):
         result = original(*a,**kw)
         raw = result[0]
         capture['boxes'] = raw['pred_bbox_allobj'].detach().float().cpu()
         capture['scores'] = raw['refer_label'].detach().float().cpu()
-        for key in ('candidate_output_mask','ranking_priority'):
-            if key in raw: capture[key] = raw[key].detach().cpu()
+        if grab_enabled:
+            torch.testing.assert_close(capture['boxes'], capture['grab_boxes'], atol=0, rtol=0)
+            if capture['query_indices'].shape != capture['boxes'].shape[:2]:
+                raise ValueError('Grab selection/query slot mismatch')
+        if 'candidate_output_mask' in raw:
+            capture['candidate_output_mask'] = raw['candidate_output_mask'].detach().cpu()
+        # Mirror the archived postprocessor: v5 supplies ranking_priority;
+        # v9 supplies the final CRS refer_logits, avoiding sigmoid tie loss.
+        ranking = raw.get('ranking_priority', raw.get('refer_logits'))
+        if ranking is not None:
+            capture['ranking_priority'] = ranking.detach().cpu()
         return result
     model.head.forward_test = head_forward
     records, metric_predictions, metric_targets = [], [], []
@@ -207,7 +238,8 @@ def main():
                         raise ValueError('Annotation/image identity mismatch at '+str(index))
                     record,error = original_record(index,ann,meta,pred,capture['boxes'][bi],capture['scores'][bi],
                         output_mask=capture['candidate_output_mask'][bi] if 'candidate_output_mask' in capture else None,
-                        raw_ranking=capture['ranking_priority'][bi] if 'ranking_priority' in capture else None)
+                        raw_ranking=capture['ranking_priority'][bi] if 'ranking_priority' in capture else None,
+                        raw_query_indices=capture['query_indices'][bi] if grab_enabled else None)
                     max_error = max(max_error,error)
                     records.append(record)
                     stream.write(json.dumps(record,ensure_ascii=False)+'\n')
@@ -225,6 +257,8 @@ def main():
                 if args.limit and len(records)>=args.limit:break
     finally:
         model.head.forward_test = original
+        if grab_handle is not None:
+            grab_handle.remove()
     top1,top5,miou = aerialvg_box_metrics(metric_predictions,metric_targets)
     # Independently verify original-image exported boxes against the original GT.
     original_predictions = [dict(scores=torch.tensor([p['score'] for p in row['predictions']]),
