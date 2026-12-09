@@ -16,7 +16,7 @@ class AerialVG(Dataset):
     def __init__(self, imgsfile, annsfile, pipeline, which_set="train", max_samples=None,
                  teacher_annsfile=None, teacher_dedup_iou=0.5,
                  teacher_nms_iou=0.5, teacher_max_boxes=None,
-                 teacher_max10=False, allow_empty_teacher=False, **kwargs):
+                 teacher_max10=False, allow_empty_teacher=False, mask_annsfile=None, **kwargs):
         if which_set not in ("train", "val", "test"):
             raise ValueError("AerialVG supports train, val, and test splits")
         if teacher_annsfile is not None and which_set != "train":
@@ -38,6 +38,19 @@ class AerialVG(Dataset):
         self.imgsfile = imgsfile
         self.pipeline = Compose(pipeline)
         self.samples = []
+
+        mask_records = None
+        if mask_annsfile is not None:
+            if which_set != "train":
+                raise ValueError("Mask annotations are for the training split")
+            mask_records = {}
+            with open(mask_annsfile, encoding="utf-8") as handle:
+                for line in handle:
+                    record = json.loads(line)
+                    sample_id = record["sample_id"]
+                    if type(sample_id) is not int or sample_id < 0 or sample_id in mask_records:
+                        raise ValueError(f"Invalid or duplicate mask sample_id={sample_id!r}")
+                    mask_records[sample_id] = record
 
         teacher_records = None
         if teacher_annsfile is not None:
@@ -91,6 +104,17 @@ class AerialVG(Dataset):
                         "refer_target_index": 0,
                         "line_number": line_number,
                     }
+                    if mask_records is not None:
+                        sample_id = line_number - 1
+                        mask = mask_records.get(sample_id)
+                        if (mask is None or mask.get("filename") != sample["filename"]
+                                or mask.get("caption") != caption or mask.get("bbox_xyxy") != boxes[0]):
+                            raise ValueError(f"Mask/annotation mismatch at sample_id={sample_id}")
+                        rle = mask.get("segmentation")
+                        if (not isinstance(rle, dict) or rle.get("size") != [record["height"], record["width"]]
+                                or not isinstance(rle.get("counts"), str) or not rle["counts"]):
+                            raise ValueError(f"Invalid mask RLE at sample_id={sample_id}")
+                        sample["mask_rle"] = rle
                     if teacher_records is not None:
                         sample_id = line_number - 1
                         if sample_id not in teacher_records:
@@ -190,6 +214,8 @@ class AerialVG(Dataset):
                 f"Teacher annotation count ({len(teacher_records)}) does not match "
                 f"training annotation count ({line_number})"
             )
+        if mask_records is not None and mask_records.keys() != {s["line_number"] - 1 for s in self.samples}:
+            raise ValueError("Mask records must match all usable training annotations")
         if max_samples is not None:
             self.samples = self.samples[:int(max_samples)]
         if not self.samples:

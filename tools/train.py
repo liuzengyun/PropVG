@@ -596,6 +596,19 @@ def main():
     cfg.timestamp = time.strftime("%Y%m%d_%H%M%S", time.localtime())
     if args.cfg_options is not None:
         cfg.merge_from_dict(args.cfg_options)
+    if "aerialsense_mask_annsfile" in cfg:
+        # Resolve training inputs from the effective head switch after CLI overrides.
+        overrides = args.cfg_options or {}
+        if "enable_mask" in overrides and "model.head.enable_mask" not in overrides:
+            cfg.model.head.enable_mask = cfg.enable_mask
+        enabled = cfg.model.head.enable_mask
+        cfg.enable_mask = enabled
+        cfg.data.train.mask_annsfile = cfg.aerialsense_mask_annsfile if enabled else None
+        for pipeline in (cfg.train_pipeline, cfg.data.train.pipeline):
+            for transform in pipeline:
+                if transform.type == "CollectData":
+                    keys = [key for key in transform["keys"] if key != "gt_mask_rle"]
+                    transform["keys"] = keys + (["gt_mask_rle"] if enabled else [])
     if args.work_dir is not None:
         cfg.work_dir = args.work_dir
     elif cfg.get("work_dir", None) is None:

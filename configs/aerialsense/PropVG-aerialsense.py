@@ -49,13 +49,14 @@ if teacher and use_auxiliary_gt:
 freeze_beit3 = False
 
 # 默认实验：PropVG + teacher + 当前Grab实现；不叠加BCEM/BIRS。
-enable_grab = True
+enable_grab = False
 # Do not allocate segmentation-only modules; shared 512-channel FPN is unchanged.
-enable_mask = False
+enable_mask = True
+aerialsense_mask_annsfile = "data/AerialSense/masks.jsonl"
 
 # 独立可选模块沿用当前设计，关闭时不构建、不改变默认Grab流程。
-detector_topk = 64  # 0不筛选；64/128等正整数为检测后定位候选上限。
-enable_bcem = True
+detector_topk = 0  # 0不筛选；64/128等正整数为检测后定位候选上限。
+enable_bcem = False
 enable_birs = False
 geometry_mode = "direction_distance"
 bcem_dict = dict(
@@ -88,7 +89,7 @@ if birs_version == "v9":
                 model_dim=128, num_heads=4, chunk_size=8, permutations=2,
                 detach_inputs=False, checkpoint_chunks=True,
                 rescale_queries=True, calibrate_crs=True, center_by_cluster=True,
-                bce_loss_weight=1.0,  # 仅v9：最终定位BCE乘数，不影响绑定/检测/Grab过滤损失。
+                bce_loss_weight=1.2,  # 仅v9：最终定位BCE乘数，不影响绑定/检测/Grab过滤损失。
                 binding_loss_weight=0.01, negative_topk=8)
 
 if birs_version == "v10":
@@ -100,7 +101,7 @@ if birs_version == "v10":
                 use_cf_gate=True, calibrate_crs=True, center_by_cluster=True,
                 bce_loss_weight=1.0, binding_loss_weight=0.1, negative_topk=8)
 
-img_size = 1200
+img_size = 586
 patch_size = 16
 img_norm_cfg = dict(
     mean=[123.675, 116.28, 103.53],
@@ -120,7 +121,8 @@ train_pipeline = [
     dict(type="DefaultFormatBundle"),
     dict(
         type="CollectData",
-        keys=["img", "ref_expr_inds", "text_attention_mask", "gt_bbox"],
+        keys=["img", "ref_expr_inds", "text_attention_mask", "gt_bbox"]
+              + (["gt_mask_rle"] if enable_mask else []),
         meta_keys=[
             "filename",
             "expression",
@@ -162,7 +164,7 @@ val_pipeline = [
 ]
 
 data = dict(
-    samples_per_gpu=8,
+    samples_per_gpu=4,
     workers_per_gpu=8,
     train=dict(
         type=dataset_type,
@@ -171,6 +173,7 @@ data = dict(
         imgsfile="data/AerialSense/images",
         pipeline=train_pipeline,
         teacher_annsfile=teacher_annsfile if teacher else None,
+        mask_annsfile=aerialsense_mask_annsfile if enable_mask else None,
         teacher_dedup_iou=teacher_dedup_iou,
         teacher_nms_iou=teacher_nms_iou,
         teacher_max_boxes=teacher_max_boxes,
@@ -223,7 +226,7 @@ model = dict(
             mask=dict(dice=1.0, bce=1.0, nt=0.2, neg=0),
             bbox=0.1,
             allbbox=0.1,
-            refer=1.0,
+            refer=10.0,
         ),
         MTD=dict(K=250),
         enable_grab=enable_grab,
@@ -249,11 +252,11 @@ use_fp16 = False
 ema = False
 ema_factor = 0.999
 
-lr = 0.0004
+lr = 0.0002
 optimizer_config = dict(
     type="Adam",
     lr=lr,
-    lr_vis_enc=0.00004,
+    lr_vis_enc=0.00002,
     lr_lan_enc=lr,
     betas=(0.9, 0.98),
     eps=1e-9,

@@ -27,6 +27,7 @@ freeze_beit3 = False
 
 enable_grab = False
 enable_mask = False
+aerialsense_mask_annsfile = "data/AerialSense/masks.jsonl"
 enable_bcem = False
 enable_birs = False
 detector_topk = 0  # 原128个检测候选全部送入CRS；不额外截断。
@@ -47,7 +48,8 @@ train_pipeline = [
     dict(type="Normalize", **img_norm_cfg),
     dict(type="DefaultFormatBundle"),
     dict(type="CollectData",
-         keys=["img", "ref_expr_inds", "text_attention_mask", "gt_bbox"],
+         keys=["img", "ref_expr_inds", "text_attention_mask", "gt_bbox"]
+              + (["gt_mask_rle"] if enable_mask else []),
          meta_keys=["filename", "expression", "ori_shape", "img_shape", "pad_shape",
                     "scale_factor", "refer_target_index", "empty"]),
 ]
@@ -71,6 +73,7 @@ data = dict(
         annsfile=aerialsense_annotation_dir + "/vg_train_odvg_source75.jsonl",
         imgsfile="data/AerialSense/images", pipeline=train_pipeline,
         teacher_annsfile=teacher_annsfile if teacher else None,
+        mask_annsfile=aerialsense_mask_annsfile if enable_mask else None,
         teacher_dedup_iou=teacher_dedup_iou, teacher_nms_iou=teacher_nms_iou,
         teacher_max_boxes=teacher_max_boxes, teacher_max10=teacher_max10,
         allow_empty_teacher=allow_empty_teacher),

@@ -1,13 +1,10 @@
-"""Dataset-local pipeline components for AerialVG.
-
-This module deliberately lives outside the original PropVG pipeline package.
-AerialVG has boxes only; the rectangle mask below is an adapter artifact that
-lets the unchanged segmentation-oriented PropVG interface consume the data.
-"""
+"""Load ODVG boxes and optional referring masks."""
 import os.path as osp
 
 import mmcv
 import numpy as np
+from mmdet.core import BitmapMasks
+from pycocotools import mask as mask_utils
 from transformers import XLMRobertaTokenizer
 
 from .builder import PIPELINES
@@ -70,4 +67,12 @@ class LoadAerialVGAnnotations:
             with_bbox=True, with_mask=False, empty=True,
             refer_target_index=[refer_target_index],
         )
+        if "mask_rle" in ann:
+            rle = ann["mask_rle"]
+            height, width = image.shape[:2]
+            if rle["size"] != [height, width]:
+                raise ValueError(f"Mask/image dimensions disagree for {filename}")
+            mask = mask_utils.decode(rle)
+            results.update(with_mask=True, gt_mask=BitmapMasks(mask[None], height, width),
+                           gt_mask_rle=rle)
         return results

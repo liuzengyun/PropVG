@@ -52,6 +52,7 @@ freeze_beit3 = False
 enable_grab = False
 # Do not allocate segmentation-only modules; shared 512-channel FPN is unchanged.
 enable_mask = False
+aerialsense_mask_annsfile = "data/AerialSense/masks.jsonl"
 
 # 独立可选模块沿用当前设计，关闭时不构建、不改变默认Grab流程。
 detector_topk = 0  # 0不筛选；64/128等正整数为检测后定位候选上限。
@@ -120,7 +121,8 @@ train_pipeline = [
     dict(type="DefaultFormatBundle"),
     dict(
         type="CollectData",
-        keys=["img", "ref_expr_inds", "text_attention_mask", "gt_bbox"],
+        keys=["img", "ref_expr_inds", "text_attention_mask", "gt_bbox"]
+              + (["gt_mask_rle"] if enable_mask else []),
         meta_keys=[
             "filename",
             "expression",
@@ -171,6 +173,7 @@ data = dict(
         imgsfile="data/AerialSense/images",
         pipeline=train_pipeline,
         teacher_annsfile=teacher_annsfile if teacher else None,
+        mask_annsfile=aerialsense_mask_annsfile if enable_mask else None,
         teacher_dedup_iou=teacher_dedup_iou,
         teacher_nms_iou=teacher_nms_iou,
         teacher_max_boxes=teacher_max_boxes,
